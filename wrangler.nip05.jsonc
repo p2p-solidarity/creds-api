@@ -55,7 +55,9 @@
 	],
 	"vars": {
 		"IOS_BUNDLE_ID": "kidneyweakx.airmeishi",
-		"ANDROID_PACKAGE": "gg.solidarity.app"
+		"ANDROID_PACKAGE": "gg.solidarity.app",
+		// Public key of the creds-notary witness key (airmeishi packages/shared CREDS_NOTARY_WITNESS_PUBKEYS).
+		"NOTARY_PUBKEYS": "408e4005c978f0e37931b71cbe182a65f21b4e37ad47051731ceae1e4f4e289c"
 	},
 	"d1_databases": [
 		{

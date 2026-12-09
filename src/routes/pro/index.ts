@@ -4,6 +4,9 @@
  *   POST /pro/license    { request: <compact JWS by the buyer's root did> }
  *                        payload { did, platform: 'ios'|'android', purchase, aud, iat }
  *                        → { license } (≤ 7 days, never past the store expiry)
+ *   POST /pro/license/renew { did, iat, sig } — the Pro notary only (sig: its
+ *                        pinned Nostr key); re-asks the store for the purchase
+ *                        bound to `did` → { license } | 402 ended | 503 retry
  *   GET  /pro/issuers    → { issuers: [did] } — the key verifiers pin
  *   DELETE /pro/binding  X-Creds-Signature by the did (lib/signedRequest.ts)
  *                        → { deleted: n } — account deletion drops every
@@ -13,6 +16,9 @@
  * purchase is bound to one did; rebinding to another did is allowed once per
  * 30 days (identity reset), and the previous did's license stops renewing.
  */
+import { schnorr } from "@noble/curves/secp256k1.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { hexToBytes } from "@noble/hashes/utils.js";
 import { Hono } from "hono";
 import { verifyCompact } from "../../lib/nip05/jws";
 import { didKeyFromScalar, mintLicense } from "../../lib/pro/license";
@@ -119,12 +125,83 @@ proRouter.post("/pro/license", async (c) => {
   const boundAt = existing && existing.did === did ? existing.bound_at : now;
   await db
     .prepare(
-      "INSERT INTO pro_bindings (purchase_key, did, product, expires_at, bound_at) VALUES (?, ?, ?, ?, ?) " +
-        "ON CONFLICT(purchase_key) DO UPDATE SET did = excluded.did, product = excluded.product, expires_at = excluded.expires_at, bound_at = excluded.bound_at",
+      "INSERT INTO pro_bindings (purchase_key, did, product, expires_at, bound_at, purchase) VALUES (?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(purchase_key) DO UPDATE SET did = excluded.did, product = excluded.product, expires_at = excluded.expires_at, bound_at = excluded.bound_at, purchase = excluded.purchase",
     )
-    .bind(store.value.key, did, store.value.productId, store.value.expiresAt, boundAt)
+    .bind(store.value.key, did, store.value.productId, store.value.expiresAt, boundAt, p["purchase"])
     .run();
 
+  const license = mintLicense(c.env.LICENSE_SIGNING_KEY, { sub: did, product: store.value.productId, storeExpiry: store.value.expiresAt }, now);
+  return c.json({ license });
+});
+
+export const RENEW_MESSAGE_PREFIX = "creds.pro.renew/v1";
+
+/** What the notary signs: the did it asks for and when. */
+export function renewMessage(did: string, iat: number): Uint8Array {
+  return sha256(new TextEncoder().encode(`${RENEW_MESSAGE_PREFIX}\n${did}\n${String(iat)}`));
+}
+
+interface RenewRow {
+  readonly purchase_key: string;
+  readonly purchase: string | null;
+}
+
+/**
+ * The notary's scheduled recheck (airmeishi #28): licenses last ≤ 7 days but
+ * the notary rechecks every 30, so it asks here instead of the app. Only the
+ * notary's pinned key may ask, and only for a did that still holds a binding;
+ * the store answers whether the subscription is still active. A replayed
+ * request can only mint another license for the same did, for the notary.
+ */
+proRouter.post("/pro/license/renew", async (c) => {
+  if (!c.env.LICENSE_SIGNING_KEY) return c.json({ error: "not_configured" }, 503);
+  const pins = (c.env.NOTARY_PUBKEYS ?? "").split(",").map((k) => k.trim()).filter((k) => /^[0-9a-f]{64}$/u.test(k));
+  if (pins.length === 0) return c.json({ error: "not_configured" }, 503);
+  const read = await readLimitedBody(c.req.raw, 1_024);
+  if (!read.ok) return c.json({ error: read.tooLarge ? "request_too_large" : "invalid_request" }, read.tooLarge ? 413 : 400);
+  let body: { did?: unknown; iat?: unknown; sig?: unknown };
+  try {
+    body = JSON.parse(new TextDecoder().decode(read.bytes)) as typeof body;
+  } catch {
+    return c.json({ error: "invalid_request" }, 400);
+  }
+  if (typeof body !== "object" || body === null) return c.json({ error: "invalid_request" }, 400);
+  const { did, iat, sig } = body;
+  if (typeof did !== "string" || !did.startsWith("did:key:z") || typeof iat !== "number" || typeof sig !== "string" || !/^[0-9a-f]{128}$/u.test(sig)) {
+    return c.json({ error: "invalid_request" }, 400);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  if (Math.abs(now - iat) > REQUEST_WINDOW_SECONDS) return c.json({ error: "stale_request" }, 401);
+  const message = renewMessage(did, iat);
+  const signedByNotary = pins.some((pub) => {
+    try {
+      return schnorr.verify(hexToBytes(sig), message, hexToBytes(pub));
+    } catch {
+      return false;
+    }
+  });
+  if (!signedByNotary) return c.json({ error: "invalid_signature" }, 401);
+
+  const db = c.env.INBOX_DB;
+  const row = await db
+    .prepare("SELECT purchase_key, purchase FROM pro_bindings WHERE did = ? ORDER BY expires_at DESC LIMIT 1")
+    .bind(did)
+    .first<RenewRow>();
+  if (!row) return c.json({ error: "no_binding" }, 402);
+  const [platform, ...rest] = row.purchase_key.split(":");
+  const purchase = row.purchase ?? rest.join(":");
+  const store =
+    platform === "ios" ? await lookupAppStore(c.env, purchase, now) : platform === "android" ? await lookupPlay(c.env, purchase, now) : null;
+  if (store === null) return c.json({ error: "no_binding" }, 402);
+  if (!store.ok) {
+    const transient = store.error === "not_configured" || store.error === "store_unreachable";
+    return c.json({ error: store.error }, transient ? 503 : 402);
+  }
+  // The purchase moved to another did since (rebind): this did is done.
+  const bound = await db.prepare("SELECT did, bound_at FROM pro_bindings WHERE purchase_key = ?").bind(store.value.key).first<BindingRow>();
+  if (bound?.did !== did) return c.json({ error: "no_binding" }, 402);
+  await db.prepare("UPDATE pro_bindings SET expires_at = ? WHERE purchase_key = ?").bind(store.value.expiresAt, store.value.key).run();
   const license = mintLicense(c.env.LICENSE_SIGNING_KEY, { sub: did, product: store.value.productId, storeExpiry: store.value.expiresAt }, now);
   return c.json({ license });
 });
