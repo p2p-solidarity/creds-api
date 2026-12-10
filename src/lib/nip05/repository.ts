@@ -214,11 +214,21 @@ export async function getHandleRebindInfo(
   nowSeconds = Math.floor(Date.now() / 1000),
 ): Promise<HandleRebindInfo | null> {
   const row = await getHandleByName(db, name);
-  const redirectIsLive =
+  let redirectIsLive =
     row?.status === "redirected" &&
     row.redirect_to !== null &&
     row.redirect_until !== null &&
     row.redirect_until > nowSeconds;
+  if (redirectIsLive && row !== null && row.redirect_to !== null) {
+    // A redirect speaks for the pubkey that renamed. Once the target name is
+    // held by anyone else (recovered, erased and re-claimed), following it
+    // would send old links to a stranger's Page.
+    const target = await db
+      .prepare("SELECT pubkey FROM nip05_handles WHERE name = ? AND status = 'active' LIMIT 1")
+      .bind(row.redirect_to)
+      .first<{ pubkey: string }>();
+    redirectIsLive = target !== null && target.pubkey === row.pubkey;
+  }
   return row === null
     ? null
     : {

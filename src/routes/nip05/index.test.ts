@@ -433,6 +433,11 @@ describe("NIP-05 endpoints", () => {
     );
     expect(replayed.status).toBe(401);
 
+    const status = await fetchRoute(new Request("https://creds.id/id/recovery?name=alicex"));
+    expect(status.status).toBe(200);
+    expect(await status.json()).toEqual({ name: "alicex", enrolled: false, domain: null });
+    expect((await fetchRoute(new Request("https://creds.id/id/recovery?name=nobody0"))).status).toBe(404);
+
     const directory = await fetchRoute(new Request("https://creds.id/.well-known/nostr.json?name=alicex"));
     expect(((await directory.json()) as { names: Record<string, string> }).names.alicex).toBe(PUBKEY);
   });
