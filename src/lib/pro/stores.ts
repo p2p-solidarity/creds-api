@@ -23,6 +23,13 @@ export type StoreResult =
   | { readonly ok: true; readonly value: StorePurchase }
   | { readonly ok: false; readonly error: "not_configured" | "not_found" | "inactive" | "store_unreachable" };
 
+/**
+ * The Pro SKUs (airmeishi `apps/expo/src/pro/purchases.ts`, same id in both
+ * stores). Any other subscription the app ever sells must not mint a Pro
+ * license, so both lookups only answer for these.
+ */
+export const PRO_PRODUCT_IDS: readonly string[] = ["gg.solidarity.pro.yearly"];
+
 const utf8 = new TextEncoder();
 const b64u = (bytes: Uint8Array | ArrayBuffer) => base64urlnopad.encode(new Uint8Array(bytes));
 const b64uJson = (v: unknown) => b64u(utf8.encode(JSON.stringify(v)));
@@ -84,6 +91,7 @@ export async function lookupAppStore(env: CloudflareBindings, transactionId: str
       const info = t.signedTransactionInfo ? decodeJwsPayload(t.signedTransactionInfo) : null;
       const expires = typeof info?.["expiresDate"] === "number" ? Math.floor(info["expiresDate"] / 1000) : 0;
       if (info === null || expires <= now || info["bundleId"] !== env.IOS_BUNDLE_ID) continue;
+      if (!PRO_PRODUCT_IDS.includes(String(info["productId"]))) continue;
       return {
         ok: true,
         value: { key: `ios:${String(info["originalTransactionId"])}`, productId: String(info["productId"]), expiresAt: expires },
@@ -132,7 +140,9 @@ export async function lookupPlay(env: CloudflareBindings, purchaseToken: string,
     if (body.subscriptionState !== "SUBSCRIPTION_STATE_ACTIVE" && body.subscriptionState !== "SUBSCRIPTION_STATE_IN_GRACE_PERIOD") {
       return { ok: false, error: "inactive" };
     }
-    const item = (body.lineItems ?? []).find((i) => i.expiryTime && Date.parse(i.expiryTime) / 1000 > now);
+    const item = (body.lineItems ?? []).find(
+      (i) => i.expiryTime && Date.parse(i.expiryTime) / 1000 > now && PRO_PRODUCT_IDS.includes(i.productId ?? ""),
+    );
     if (!item?.productId || !item.expiryTime) return { ok: false, error: "inactive" };
     return {
       ok: true,

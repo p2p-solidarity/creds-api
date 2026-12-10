@@ -6,8 +6,9 @@ import { admitNip05Write } from "../../lib/writeLimiter";
 import { verifyNip98Authorization } from "../../lib/nip05/auth";
 import { MAX_OLD_RECORD_JWS_BYTES } from "../../lib/nip05/constants";
 import { createWorkerResolverIO } from "../../lib/nip05/dnsBinding";
-import { serializeEnrollment, verifyEnrollmentEvidence } from "../../lib/nip05/recovery";
-import { setRecoveryEnrollment } from "../../lib/nip05/repository";
+import { parseEnrollment, serializeEnrollment, verifyEnrollmentEvidence } from "../../lib/nip05/recovery";
+import { getActiveRecoveryState, setRecoveryEnrollment } from "../../lib/nip05/repository";
+import { validateNip05Name } from "../../lib/nip05/name";
 import { parseRecoveryEnrollBody } from "../../lib/nip05/request";
 import { ErrorSchema } from "./schemas";
 
@@ -91,5 +92,39 @@ export const recoveryHandler = async (c: Context<{ Bindings: CloudflareBindings 
   } catch (error) {
     console.error("NIP-05 recovery enrollment failed", error);
     return c.json({ error: "storage_failed" }, 500);
+  }
+};
+
+export const recoveryStatusRoute = createRoute({
+  method: "get",
+  path: "/id/recovery",
+  summary: "Whether an active name has a live recovery enrollment, and on which domain",
+  description:
+    "Public read. The domain is the same `dns:` claim the holder's public Page already makes. An enrollment made by an earlier holder of the row is void and reads as not enrolled.",
+  request: { query: z.object({ name: z.string().optional() }) },
+  responses: {
+    200: { description: "Enrollment state", content: { "application/json": { schema: RecoveryResponseSchema } } },
+    404: { description: "No active registration for that name", content: { "application/json": { schema: ErrorSchema } } },
+    500: { description: "Unexpected failure", content: { "application/json": { schema: ErrorSchema } } },
+  },
+});
+
+export const recoveryStatusHandler = async (c: Context<{ Bindings: CloudflareBindings }>) => {
+  const headers = { "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" };
+  const validation = validateNip05Name(c.req.query("name") ?? "");
+  if (!validation.valid) return c.json({ error: "name_not_found" }, 404, headers);
+  try {
+    const state = await getActiveRecoveryState(c.env.INBOX_DB, validation.name);
+    if (state === null) return c.json({ error: "name_not_found" }, 404, headers);
+    const enrollment = parseEnrollment(state.enrollment);
+    const live = enrollment !== null && enrollment.pubkey === state.pubkey.toLowerCase();
+    return c.json(
+      { name: validation.name, enrolled: live, domain: live ? enrollment.domain : null },
+      200,
+      headers,
+    );
+  } catch (error) {
+    console.error("NIP-05 recovery status failed", error);
+    return c.json({ error: "storage_failed" }, 500, headers);
   }
 };

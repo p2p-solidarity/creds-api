@@ -330,6 +330,23 @@ describe("NIP-05 repository", () => {
       });
     }
 
+    test("an old name stops redirecting once its target is held by another pubkey", async () => {
+      await registerHandle(d1, registration("alice", { nowSeconds: START_TIME }));
+      await registerHandle(d1, registration("bravo", { nowSeconds: START_TIME + 1 }));
+      expect(await getHandleRebindInfo(d1, "alice", START_TIME + 2)).toMatchObject({
+        status: "redirected",
+        redirectTo: "bravo",
+      });
+      expect(await enroll("bravo")).toBe("ok");
+      expect(await recoverHandle(d1, recovery("bravo"))).toMatchObject({ ok: true, pubkey: PUBKEY_B });
+
+      expect(await getHandleRebindInfo(d1, "alice", START_TIME + 3)).toMatchObject({
+        status: "released",
+        redirectTo: null,
+        redirectUntil: null,
+      });
+    });
+
     test("rebinds the name and stamps a permanent generation marker", async () => {
       await registerHandle(d1, registration("alice"));
       expect(await enroll("alice")).toBe("ok");

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { p256 } from "@noble/curves/nist.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { Database } from "bun:sqlite";
 import type { CloudflareBindings } from "../../types/bindings";
@@ -89,7 +91,7 @@ describe("POST /pro/license/renew", () => {
     globalThis.fetch = (async () => {
       storeCalls += 1;
       if (storeStatus === 0) return new Response("down", { status: 500 });
-      const info = { originalTransactionId: "1", productId: "pro.yearly", bundleId: "kidneyweakx.airmeishi", expiresDate: (Date.now() / 1000 + 300 * 86_400) * 1000 };
+      const info = { originalTransactionId: "1", productId: "gg.solidarity.pro.yearly", bundleId: "kidneyweakx.airmeishi", expiresDate: (Date.now() / 1000 + 300 * 86_400) * 1000 };
       return Response.json({ data: [{ lastTransactions: [{ status: storeStatus, signedTransactionInfo: jwsPayload(info) }] }] });
     }) as unknown as typeof fetch;
   });
@@ -144,7 +146,7 @@ describe("POST /pro/license/renew", () => {
     globalThis.fetch = (async (input: string | URL | Request) => {
       storeCalls += 1;
       const id = String(input).split("/").pop()!;
-      const info = { originalTransactionId: id, productId: id === "100" ? "pro.yearly" : "pro.monthly", bundleId: "kidneyweakx.airmeishi", expiresDate: (Date.now() / 1000 + 20 * 86_400) * 1000 };
+      const info = { originalTransactionId: id, productId: "gg.solidarity.pro.yearly", bundleId: "kidneyweakx.airmeishi", expiresDate: (Date.now() / 1000 + 20 * 86_400) * 1000 };
       // 100 was refunded (status 5), 200 is active.
       return Response.json({ data: [{ lastTransactions: [{ status: id === "100" ? 5 : 1, signedTransactionInfo: jwsPayload(info) }] }] });
     }) as unknown as typeof fetch;
@@ -160,7 +162,7 @@ describe("POST /pro/license/renew", () => {
     globalThis.fetch = (async (input: string | URL | Request) => {
       const id = String(input).split("/").pop()!;
       if (id === "300") return new Response("down", { status: 500 });
-      const info = { originalTransactionId: id, productId: "pro.yearly", bundleId: "kidneyweakx.airmeishi", expiresDate: (Date.now() / 1000 + 20 * 86_400) * 1000 };
+      const info = { originalTransactionId: id, productId: "gg.solidarity.pro.yearly", bundleId: "kidneyweakx.airmeishi", expiresDate: (Date.now() / 1000 + 20 * 86_400) * 1000 };
       return Response.json({ data: [{ lastTransactions: [{ status: 2, signedTransactionInfo: jwsPayload(info) }] }] });
     }) as unknown as typeof fetch;
     expect((await renew(signed(DID))).status).toBe(503);
@@ -173,5 +175,61 @@ describe("POST /pro/license/renew", () => {
     expect((await renew({ ...forged, did: didKeyFromScalar(OTHER) })).status).toBe(401);
     expect((await renew({ did: DID })).status).toBe(400);
     expect(storeCalls).toBe(0);
+  });
+});
+
+describe("POST /pro/license", () => {
+  const realFetch = globalThis.fetch;
+  let productId = "gg.solidarity.pro.yearly";
+
+  beforeEach(async () => {
+    const key = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]);
+    const pkcs8 = Buffer.from(await crypto.subtle.exportKey("pkcs8", key.privateKey)).toString("base64");
+    env = Object.assign(env, {
+      LICENSE_SIGNING_KEY: "66".repeat(32),
+      ASC_P8_KEY: `-----BEGIN PRIVATE KEY-----\n${pkcs8}\n-----END PRIVATE KEY-----`,
+      ASC_KEY_ID: "k",
+      ASC_ISSUER_ID: "i",
+      IOS_BUNDLE_ID: "kidneyweakx.airmeishi",
+    });
+    productId = "gg.solidarity.pro.yearly";
+    globalThis.fetch = (async () => {
+      const info = { originalTransactionId: "77", productId, bundleId: "kidneyweakx.airmeishi", expiresDate: (Date.now() / 1000 + 300 * 86_400) * 1000 };
+      const payload = Buffer.from(JSON.stringify(info)).toString("base64url");
+      return Response.json({ data: [{ lastTransactions: [{ status: 1, signedTransactionInfo: `e30.${payload}.sig` }] }] });
+    }) as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  const ask = (scalar: string) => {
+    const did = didKeyFromScalar(scalar);
+    const utf8 = new TextEncoder();
+    const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64url");
+    const header = b64(utf8.encode(JSON.stringify({ alg: "ES256", kid: `${did}#0` })));
+    const payload = b64(utf8.encode(JSON.stringify({ did, platform: "ios", purchase: "77", aud: "creds.id/pro/license", iat: Math.floor(Date.now() / 1000) })));
+    const sig = p256.sign(sha256(utf8.encode(`${header}.${payload}`)), hexToBytes(scalar), { prehash: false });
+    const request = `${header}.${payload}.${b64(sig)}`;
+    return proRouter.fetch(new Request("https://creds.id/pro/license", { method: "POST", body: JSON.stringify({ request }) }), env);
+  };
+
+  // Audit 2026-12-10 C3: the cooldown read and the upsert were two statements.
+  test("a second did can't take a freshly bound purchase; the first did keeps renewing", async () => {
+    expect((await ask(SCALAR)).status).toBe(200);
+    const second = await ask(OTHER);
+    expect(second.status).toBe(409);
+    expect(((await second.json()) as { error: string }).error).toBe("rebind_cooldown");
+    expect(sqlite.query("SELECT did FROM pro_bindings WHERE purchase_key = 'ios:77'").get()).toEqual({ did: didKeyFromScalar(SCALAR) });
+    expect((await ask(SCALAR)).status).toBe(200);
+    sqlite.query("UPDATE pro_bindings SET bound_at = 0 WHERE purchase_key = 'ios:77'").run();
+    expect((await ask(OTHER)).status).toBe(200);
+    expect(sqlite.query("SELECT did FROM pro_bindings WHERE purchase_key = 'ios:77'").get()).toEqual({ did: didKeyFromScalar(OTHER) });
+  });
+
+  test("a subscription that isn't the Pro SKU mints nothing", async () => {
+    productId = "gg.solidarity.something.else";
+    expect((await ask(SCALAR)).status).toBe(402);
   });
 });
