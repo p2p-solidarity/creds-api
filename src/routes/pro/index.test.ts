@@ -1,9 +1,11 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { schnorr } from "@noble/curves/secp256k1.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { Database } from "bun:sqlite";
 import type { CloudflareBindings } from "../../types/bindings";
 import { didKeyFromScalar } from "../../lib/pro/license";
 import { NONCE_TABLE_SQL, signRequest } from "../../testing/signRequest";
-import { proRouter } from "./index";
+import { proRouter, renewMessage } from "./index";
 
 const SCALAR = "33".repeat(32);
 const OTHER = "44".repeat(32);
@@ -14,16 +16,18 @@ let env: CloudflareBindings;
 beforeEach(async () => {
   sqlite = new Database(":memory:");
   sqlite.exec(await Bun.file(new URL("../../../drizzle/0004_pro_bindings.sql", import.meta.url)).text());
+  sqlite.exec(await Bun.file(new URL("../../../drizzle/0007_pro_bindings_purchase.sql", import.meta.url)).text());
   sqlite.exec(NONCE_TABLE_SQL);
   const db = {
     prepare: (sql: string) => ({
       bind: (...bindings: unknown[]) => ({
         run: async () => ({ meta: { changes: sqlite.query(sql).run(...(bindings as never[])).changes } }),
+        first: async () => sqlite.query(sql).get(...(bindings as never[])) ?? null,
       }),
     }),
   };
   env = { INBOX_DB: db } as unknown as CloudflareBindings;
-  const insert = sqlite.query("INSERT INTO pro_bindings VALUES (?, ?, 'p', 0, 0)");
+  const insert = sqlite.query("INSERT INTO pro_bindings (purchase_key, did, product, expires_at, bound_at) VALUES (?, ?, 'p', 0, 0)");
   insert.run("ios:1", didKeyFromScalar(SCALAR));
   insert.run("ios:2", didKeyFromScalar(OTHER));
 });
@@ -54,5 +58,88 @@ describe("DELETE /pro/binding", () => {
     expect((await remove(signRequest(SCALAR, { m: "DELETE", p: "/pro/binding", aud: "creds.id/pro/license" }))).status).toBe(401);
     expect((await remove(signRequest(SCALAR, { m: "DELETE", p: "/pro/binding", iat: Math.floor(Date.now() / 1000) - 301 }))).status).toBe(401);
     expect(sqlite.query("SELECT COUNT(*) AS n FROM pro_bindings").get()).toEqual({ n: 2 });
+  });
+});
+
+// #28 (airmeishi): the notary's 30-day recheck outlives the 7-day license.
+describe("POST /pro/license/renew", () => {
+  const NOTARY = "55".repeat(32);
+  const NOTARY_PUB = bytesToHex(schnorr.getPublicKey(hexToBytes(NOTARY)));
+  const DID = didKeyFromScalar(SCALAR);
+  const realFetch = globalThis.fetch;
+  let storeStatus = 1;
+  let storeCalls = 0;
+
+  const jwsPayload = (v: unknown) => `e30.${Buffer.from(JSON.stringify(v)).toString("base64url")}.sig`;
+
+  beforeEach(async () => {
+    const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign"])) as CryptoKeyPair;
+    const pkcs8 = Buffer.from(await crypto.subtle.exportKey("pkcs8", pair.privateKey)).toString("base64");
+    Object.assign(env, {
+      LICENSE_SIGNING_KEY: "66".repeat(32),
+      NOTARY_PUBKEYS: NOTARY_PUB,
+      ASC_P8_KEY: `-----BEGIN PRIVATE KEY-----\n${pkcs8}\n-----END PRIVATE KEY-----`,
+      ASC_KEY_ID: "k",
+      ASC_ISSUER_ID: "i",
+      IOS_BUNDLE_ID: "kidneyweakx.airmeishi",
+    });
+    storeStatus = 1;
+    storeCalls = 0;
+    globalThis.fetch = (async () => {
+      storeCalls += 1;
+      if (storeStatus === 0) return new Response("down", { status: 500 });
+      const info = { originalTransactionId: "1", productId: "pro.yearly", bundleId: "kidneyweakx.airmeishi", expiresDate: (Date.now() / 1000 + 300 * 86_400) * 1000 };
+      return Response.json({ data: [{ lastTransactions: [{ status: storeStatus, signedTransactionInfo: jwsPayload(info) }] }] });
+    }) as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  const renew = (body: unknown) =>
+    proRouter.fetch(new Request("https://creds.id/pro/license/renew", { method: "POST", body: JSON.stringify(body) }), env);
+
+  const signed = (did: string, key = NOTARY, iat = Math.floor(Date.now() / 1000)) => ({
+    did,
+    iat,
+    sig: bytesToHex(schnorr.sign(renewMessage(did, iat), hexToBytes(key))),
+  });
+
+  test("an active subscription gets a fresh license for the bound did", async () => {
+    const res = await renew(signed(DID));
+    expect(res.status).toBe(200);
+    const { license } = (await res.json()) as { license: string };
+    const payload = JSON.parse(Buffer.from(license.split(".")[1]!, "base64url").toString()) as { sub: string; exp: number; iat: number };
+    expect(payload.sub).toBe(DID);
+    expect(payload.exp - payload.iat).toBe(7 * 86_400);
+  });
+
+  test("an ended subscription, or a did with no binding, says so (402)", async () => {
+    storeStatus = 2; // expired
+    expect((await renew(signed(DID))).status).toBe(402);
+    expect((await renew(signed(didKeyFromScalar("77".repeat(32))))).status).toBe(402);
+  });
+
+  test("a store outage is retryable (503), not an ending", async () => {
+    storeStatus = 0;
+    expect((await renew(signed(DID))).status).toBe(503);
+  });
+
+  test("a purchase rebound to another did stops renewing the old one", async () => {
+    sqlite.query("UPDATE pro_bindings SET did = ? WHERE purchase_key = 'ios:1'").run(didKeyFromScalar(OTHER));
+    sqlite.query("INSERT INTO pro_bindings (purchase_key, did, product, expires_at, bound_at) VALUES ('ios:9', ?, 'p', 0, 0)").run(DID);
+    // DID's own row points at a purchase whose store key ('ios:1') is now bound elsewhere.
+    sqlite.query("UPDATE pro_bindings SET purchase = '1' WHERE purchase_key = 'ios:9'").run();
+    expect((await renew(signed(DID))).status).toBe(402);
+  });
+
+  test("only the pinned notary key, fresh, may ask", async () => {
+    expect((await renew(signed(DID, "88".repeat(32)))).status).toBe(401);
+    expect((await renew(signed(DID, NOTARY, Math.floor(Date.now() / 1000) - 301))).status).toBe(401);
+    const forged = signed(DID);
+    expect((await renew({ ...forged, did: didKeyFromScalar(OTHER) })).status).toBe(401);
+    expect((await renew({ did: DID })).status).toBe(400);
+    expect(storeCalls).toBe(0);
   });
 });

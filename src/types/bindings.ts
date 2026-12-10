@@ -22,6 +22,8 @@ export interface CloudflareBindings {
   /** Play Developer API service-account JSON + package name. */
   PLAY_SERVICE_ACCOUNT_JSON?: string;
   ANDROID_PACKAGE?: string;
+  /** Hex x-only pubkey(s) of the creds.id Pro notary, comma separated: who may call /pro/license/renew. */
+  NOTARY_PUBKEYS?: string;
 }
 
 export type { CloudflareBindings as default };
