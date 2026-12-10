@@ -80,6 +80,58 @@ export type StoredNameState =
   | { state: "taken" }
   | { state: "tombstoned" };
 
+/** The active holder of `name` and its raw recovery enrollment (null: none). */
+export async function getActiveRecoveryState(
+  db: D1Database,
+  name: string,
+): Promise<{ pubkey: string; enrollment: string | null } | null> {
+  const row = await db
+    .prepare(
+      `SELECT pubkey, recovery_enrollment
+       FROM nip05_handles
+       WHERE name = ? AND status = 'active'
+       LIMIT 1`,
+    )
+    .bind(name)
+    .first<{ pubkey: string; recovery_enrollment: string | null }>();
+  return row === null ? null : { pubkey: row.pubkey, enrollment: row.recovery_enrollment };
+}
+
+export type SetRecoveryEnrollmentResult = "ok" | "replay" | "not_holder";
+
+/**
+ * Write (or clear, `value: null`) the enrollment on `name`, only while
+ * `pubkey` holds it. The NIP-98 event id is spent in the same batch, so a
+ * captured enroll request can't be replayed after a revoke.
+ */
+export async function setRecoveryEnrollment(
+  db: D1Database,
+  input: { name: string; pubkey: string; value: string | null; eventId: string; nonceExpiresAt: number },
+): Promise<SetRecoveryEnrollmentResult> {
+  let results: D1Result[];
+  try {
+    results = await db.batch([
+      db
+        .prepare("INSERT INTO signed_request_nonces (jti, expires_at) VALUES (?, ?)")
+        .bind(`nip98:${input.eventId}`, input.nonceExpiresAt),
+      db
+        .prepare(
+          `UPDATE nip05_handles SET recovery_enrollment = ?
+           WHERE name = ? AND pubkey = ? AND status = 'active'`,
+        )
+        .bind(input.value, input.name, input.pubkey),
+    ]);
+  } catch {
+    const spent = await db
+      .prepare("SELECT 1 AS hit FROM signed_request_nonces WHERE jti = ?")
+      .bind(`nip98:${input.eventId}`)
+      .first<{ hit: number }>();
+    if (spent !== null) return "replay";
+    throw new Error("recovery enrollment write failed");
+  }
+  return getChangeCount(results[1]!) > 0 ? "ok" : "not_holder";
+}
+
 export async function findActiveDirectoryEntry(
   db: D1Database,
   name: string,
@@ -295,6 +347,10 @@ export interface RecoverHandleInput {
   eventId: string;
   authEvent: string;
   nowSeconds: number;
+  /** The raw `recovery_enrollment` the evidence was checked against; the batch commits only if it is unchanged. */
+  enrollment: string;
+  /** The applicant's own active name the batch releases, exactly as they signed it (null: none). */
+  releaseName: string | null;
 }
 
 export type RecoverHandleResult =
@@ -346,6 +402,16 @@ export async function recoverHandle(
       // The name is already theirs; nothing to recover.
       return { ok: false, error: "state_changed" };
     }
+    const recoveryState = await getActiveRecoveryState(db, input.name);
+    if (recoveryState?.enrollment !== input.enrollment) {
+      // Revoked, replaced or spent since the evidence was checked.
+      return { ok: false, error: "state_changed" };
+    }
+    // Never release a name the applicant did not sign for: a retry must not
+    // pick a different one if their active name changed meanwhile.
+    if ((active?.name ?? null) !== input.releaseName) {
+      return { ok: false, error: "state_changed" };
+    }
 
     try {
       await executeRecoverBatch(db, input, active);
@@ -382,8 +448,9 @@ async function executeRecoverBatch(
       sql: `EXISTS (
         SELECT 1 FROM nip05_handles
         WHERE name = ? AND pubkey = ? AND status = 'active'
+          AND recovery_enrollment = ?
       )`,
-      bindings: [input.name, input.expectedPubkey],
+      bindings: [input.name, input.expectedPubkey, input.enrollment],
     },
     active === null
       ? {
@@ -456,12 +523,15 @@ async function executeRecoverBatch(
       .prepare(
         `UPDATE nip05_handles
          SET pubkey = ?,
+             relays = '[]',
+             recovery_enrollment = NULL,
              updated_at = ?,
              rebind_generation = rebind_generation + 1,
              rebound_at = ?
          WHERE name = ?
            AND pubkey = ?
            AND status = 'active'
+           AND recovery_enrollment = ?
            AND EXISTS (SELECT 1 FROM nip05_audit WHERE event_id = ?)`,
       )
       .bind(
@@ -470,6 +540,7 @@ async function executeRecoverBatch(
         input.nowSeconds,
         input.name,
         input.expectedPubkey,
+        input.enrollment,
         input.eventId,
       ),
   );

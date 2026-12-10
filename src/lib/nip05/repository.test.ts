@@ -1,17 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
+import { NONCE_TABLE_SQL } from "../../testing/signRequest";
 import { ERASED_NAME_COOLDOWN_SECONDS } from "./constants";
 import {
   ERASED_PUBKEY,
   eraseHandlesForPubkey,
   findActiveDirectoryEntry,
+  getActiveRecoveryState,
   getHandleRebindInfo,
   getStoredNameState,
   purgeExpiredNip05Data,
   recoverHandle,
   registerHandle,
   releaseHandle,
+  setRecoveryEnrollment,
   type RecoverHandleInput,
   type RegisterHandleInput,
   type ReleaseHandleInput,
@@ -76,6 +79,10 @@ beforeEach(async () => {
     new URL("../../../drizzle/0001_nip05.sql", import.meta.url),
   ).text();
   sqlite.exec(migration);
+  sqlite.exec(
+    await Bun.file(new URL("../../../drizzle/0008_nip05_recovery_enrollment.sql", import.meta.url)).text(),
+  );
+  sqlite.exec(NONCE_TABLE_SQL);
   d1 = new TestD1Database(sqlite) as unknown as D1Database;
   eventSequence = 0;
 });
@@ -304,12 +311,28 @@ describe("NIP-05 repository", () => {
         eventId: eventSequence.toString(16).padStart(64, "0"),
         authEvent: `{"sequence":${eventSequence}}`,
         nowSeconds: START_TIME + eventSequence,
+        enrollment: enrollmentOf(PUBKEY_A),
+        releaseName: null,
         ...overrides,
       };
     }
 
+    const enrollmentOf = (pubkey: string) => `{"id":"e-${pubkey.slice(0, 4)}","pubkey":"${pubkey}"}`;
+
+    async function enroll(name: string, pubkey: string = PUBKEY_A, value: string | null = enrollmentOf(pubkey)) {
+      eventSequence += 1;
+      return setRecoveryEnrollment(d1, {
+        name,
+        pubkey,
+        value,
+        eventId: eventSequence.toString(16).padStart(64, "0"),
+        nonceExpiresAt: START_TIME + 600,
+      });
+    }
+
     test("rebinds the name and stamps a permanent generation marker", async () => {
       await registerHandle(d1, registration("alice"));
+      expect(await enroll("alice")).toBe("ok");
 
       expect(await recoverHandle(d1, recovery("alice"))).toMatchObject({
         ok: true,
@@ -321,11 +344,18 @@ describe("NIP-05 repository", () => {
         pubkey: PUBKEY_B,
       });
 
-      // G5: monotonic, never reset — a second recovery keeps counting.
+      // The enrollment is spent: the same evidence can't move the name twice.
+      expect(await getActiveRecoveryState(d1, "alice")).toEqual({ pubkey: PUBKEY_B, enrollment: null });
+      expect(
+        await recoverHandle(d1, recovery("alice", { expectedPubkey: PUBKEY_B, pubkey: PUBKEY_A })),
+      ).toEqual({ ok: false, error: "state_changed" });
+
+      // G5: monotonic, never reset — a second (re-enrolled) recovery keeps counting.
+      expect(await enroll("alice", PUBKEY_B)).toBe("ok");
       expect(
         await recoverHandle(
           d1,
-          recovery("alice", { expectedPubkey: PUBKEY_B, pubkey: PUBKEY_A }),
+          recovery("alice", { expectedPubkey: PUBKEY_B, pubkey: PUBKEY_A, enrollment: enrollmentOf(PUBKEY_B) }),
         ),
       ).toMatchObject({ ok: true, rebindGeneration: 2 });
     });
@@ -333,8 +363,11 @@ describe("NIP-05 repository", () => {
     test("releases the applicant's current name so the unique index allows the rebind", async () => {
       await registerHandle(d1, registration("alice"));
       await registerHandle(d1, registration("bravo0", { pubkey: PUBKEY_B }));
+      await enroll("alice");
 
-      expect(await recoverHandle(d1, recovery("alice"))).toMatchObject({
+      // Only the name the applicant signed for is released.
+      expect(await recoverHandle(d1, recovery("alice"))).toEqual({ ok: false, error: "state_changed" });
+      expect(await recoverHandle(d1, recovery("alice", { releaseName: "bravo0" }))).toMatchObject({
         ok: true,
         releasedName: "bravo0",
       });
@@ -368,8 +401,35 @@ describe("NIP-05 repository", () => {
       });
     });
 
+    test("refuses when the enrollment was revoked or replaced under the request", async () => {
+      await registerHandle(d1, registration("alice"));
+      await enroll("alice");
+      const input = recovery("alice");
+      expect(await enroll("alice", PUBKEY_A, '{"id":"e-new","pubkey":"x"}')).toBe("ok");
+      expect(await recoverHandle(d1, input)).toEqual({ ok: false, error: "state_changed" });
+      expect(await enroll("alice", PUBKEY_A, null)).toBe("ok");
+      expect(await recoverHandle(d1, recovery("alice"))).toEqual({ ok: false, error: "state_changed" });
+      expect(await findActiveDirectoryEntry(d1, "alice")).toMatchObject({ pubkey: PUBKEY_A });
+    });
+
+    test("only the active holder can enroll, and an enroll event is single-use", async () => {
+      await registerHandle(d1, registration("alice"));
+      expect(await enroll("alice", PUBKEY_B)).toBe("not_holder");
+      eventSequence += 1;
+      const once = {
+        name: "alice",
+        pubkey: PUBKEY_A,
+        value: enrollmentOf(PUBKEY_A),
+        eventId: eventSequence.toString(16).padStart(64, "0"),
+        nonceExpiresAt: START_TIME + 600,
+      };
+      expect(await setRecoveryEnrollment(d1, once)).toBe("ok");
+      expect(await setRecoveryEnrollment(d1, once)).toBe("replay");
+    });
+
     test("rejects a replayed recovery event", async () => {
       await registerHandle(d1, registration("alice"));
+      await enroll("alice");
       const input = recovery("alice");
       expect(await recoverHandle(d1, input)).toMatchObject({ ok: true });
       expect(await recoverHandle(d1, input)).toEqual({

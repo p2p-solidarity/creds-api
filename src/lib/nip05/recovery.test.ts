@@ -3,15 +3,27 @@
  * to an attacker, so every step gets an explicit denial test. Vectors are
  * signed by the app repo's own `@solidarity/shared` (see the JSON's
  * `description`), not hand-rolled here.
+ *
+ * Since 2026-12-10 recovery trusts only what the holder ENROLLED with their
+ * live key (`verifyEnrollmentEvidence`), never a record the applicant brings:
+ * the old design accepted any self-signed "old record" that named the
+ * victim's npub, which let anyone with a domain take over any name.
  */
 import { describe, expect, test } from "bun:test";
 
-import { parseBindingDomain, verifyRecoveryEvidence } from "./recovery";
-import type { ResolverIO } from "./dnsBinding";
+import {
+  parseBindingDomain,
+  parseEnrollment,
+  serializeEnrollment,
+  verifyEnrollmentEvidence,
+  verifyRecoveryEvidence,
+  type RecoveryEnrollment,
+} from "./recovery";
+import { resolveDomainDidTxtOnly, type ResolverIO } from "./dnsBinding";
 import vectors from "./vectors/recovery.json";
 
-/** Resolver that answers `_did.<domain>` with `did`, and 404s `.well-known`. */
-function resolverFor(did: string | null): ResolverIO {
+/** Resolver that answers `_did.<domain>` with `did`; `.well-known` would say `wellKnownDid`. */
+function resolverFor(did: string | null, wellKnownDid: string | null = null): ResolverIO {
   return {
     async dnsTxt() {
       return did === null
@@ -19,7 +31,7 @@ function resolverFor(did: string | null): ResolverIO {
         : { ok: true as const, records: [`"did=${did}"`] };
     },
     async fetchText() {
-      return { ok: true as const, value: null };
+      return { ok: true as const, value: wellKnownDid === null ? null : `did=${wellKnownDid}` };
     },
   };
 }
@@ -33,14 +45,20 @@ const unreachableResolver: ResolverIO = {
   },
 };
 
-function baseEvidence() {
+/** What the old holder enrolled while they still had their keys. */
+const enrolled: RecoveryEnrollment = {
+  id: "e1",
+  pubkey: vectors.old.nostrPubkeyHex,
+  did: vectors.old.did,
+  domain: vectors.domain,
+};
+
+function recoveryInput() {
   return {
-    name: "alicex",
     storedPubkey: vectors.old.nostrPubkeyHex,
+    enrollment: enrolled as RecoveryEnrollment | null,
     newPubkey: vectors.new.nostrPubkeyHex,
-    oldRecordJws: vectors.old.jws,
     newRecordJws: vectors.new.jws,
-    binding: `dns:${vectors.domain}`,
   };
 }
 
@@ -57,122 +75,131 @@ describe("parseBindingDomain", () => {
   );
 });
 
-describe("verifyRecoveryEvidence — the happy path", () => {
-  test("accepts when all five checks line up", async () => {
-    const result = await verifyRecoveryEvidence(
-      baseEvidence(),
-      resolverFor(vectors.new.did),
+describe("verifyEnrollmentEvidence", () => {
+  const enroll = (over: Partial<{ signer: string; recordJws: string; binding: string }> = {}) => ({
+    signer: vectors.old.nostrPubkeyHex,
+    recordJws: vectors.old.jws,
+    binding: `dns:${vectors.domain}`,
+    ...over,
+  });
+
+  test("accepts the holder's own Page whose domain points at its did", async () => {
+    const result = await verifyEnrollmentEvidence(enroll(), resolverFor(vectors.old.did));
+    expect(result).toEqual({ ok: true, did: vectors.old.did, domain: vectors.domain });
+  });
+
+  test("a record naming another npub than the signer is refused", async () => {
+    const result = await verifyEnrollmentEvidence(
+      enroll({ recordJws: vectors.unrelated.jws }),
+      resolverFor(vectors.unrelated.did),
     );
+    expect(result).toEqual({ ok: false, detail: "pubkey_mismatch" });
+  });
+
+  test("a binding the record does not claim is refused", async () => {
+    const result = await verifyEnrollmentEvidence(
+      enroll({ binding: "dns:attacker.example" }),
+      resolverFor(vectors.old.did),
+    );
+    expect(result).toEqual({ ok: false, detail: "binding_not_claimed" });
+  });
+
+  test("a domain that does not point at the record's did is refused", async () => {
+    const result = await verifyEnrollmentEvidence(enroll(), resolverFor(vectors.unrelated.did));
+    expect(result).toEqual({ ok: false, detail: "binding_not_transferred" });
+  });
+
+  test("a tampered record is refused", async () => {
+    const result = await verifyEnrollmentEvidence(
+      enroll({ recordJws: `${vectors.old.jws.slice(0, -4)}AAAA` }),
+      resolverFor(vectors.old.did),
+    );
+    expect(result).toEqual({ ok: false, detail: "jws_invalid" });
+  });
+});
+
+describe("verifyRecoveryEvidence — the happy path", () => {
+  test("accepts when the enrolled domain now points at the new did", async () => {
+    const result = await verifyRecoveryEvidence(recoveryInput(), resolverFor(vectors.new.did));
     expect(result).toEqual({ ok: true, newDid: vectors.new.did });
   });
 });
 
 describe("verifyRecoveryEvidence — every denial path", () => {
-  test("step 3: an authentic record for a DIFFERENT identity cannot claim this name", async () => {
-    // The anchor. Without it anyone could submit any well-formed record.
+  test("regression 2026-12-10: no enrollment, no recovery — whatever the applicant's domain says", async () => {
     const result = await verifyRecoveryEvidence(
-      { ...baseEvidence(), oldRecordJws: vectors.unrelated.jws },
+      { ...recoveryInput(), enrollment: null },
       resolverFor(vectors.new.did),
     );
-    expect(result).toEqual({ ok: false, detail: "pubkey_mismatch" });
+    expect(result).toEqual({ ok: false, detail: "not_enrolled" });
   });
 
-  test("step 3: stored pubkey that does not match the old record is refused", async () => {
+  test("an enrollment made by an earlier holder of the name does not count", async () => {
     const result = await verifyRecoveryEvidence(
-      { ...baseEvidence(), storedPubkey: vectors.unrelated.nostrPubkeyHex },
+      { ...recoveryInput(), storedPubkey: vectors.unrelated.nostrPubkeyHex },
       resolverFor(vectors.new.did),
     );
-    expect(result).toEqual({ ok: false, detail: "pubkey_mismatch" });
+    expect(result).toEqual({ ok: false, detail: "not_enrolled" });
   });
 
-  test("step 4: a binding the old record never claimed is refused", async () => {
+  test("a new record on a domain other than the enrolled one is refused", async () => {
     const result = await verifyRecoveryEvidence(
-      { ...baseEvidence(), binding: "dns:attacker.example" },
-      resolverFor(vectors.new.did),
-    );
-    expect(result).toEqual({ ok: false, detail: "binding_not_claimed" });
-  });
-
-  test("step 5: the NIP-98 signer must be the npub the new record claims", async () => {
-    const result = await verifyRecoveryEvidence(
-      { ...baseEvidence(), newPubkey: vectors.unrelated.nostrPubkeyHex },
-      resolverFor(vectors.new.did),
-    );
-    expect(result).toEqual({ ok: false, detail: "pubkey_mismatch" });
-  });
-
-  test("step 5: a new record that does not re-claim the binding is refused", async () => {
-    const result = await verifyRecoveryEvidence(
-      { ...baseEvidence(), newRecordJws: vectors.new.jwsWithoutBinding },
+      { ...recoveryInput(), enrollment: { ...enrolled, domain: "victim.example" } },
       resolverFor(vectors.new.did),
     );
     expect(result).toEqual({ ok: false, detail: "binding_not_claimed" });
   });
 
-  test("step 5: reusing the SAME did is a rename, not a recovery", async () => {
+  test("the NIP-98 signer must be the npub the new record claims", async () => {
     const result = await verifyRecoveryEvidence(
-      {
-        ...baseEvidence(),
-        newRecordJws: vectors.old.jws,
-        newPubkey: vectors.old.nostrPubkeyHex,
-      },
+      { ...recoveryInput(), newPubkey: vectors.unrelated.nostrPubkeyHex },
+      resolverFor(vectors.new.did),
+    );
+    expect(result).toEqual({ ok: false, detail: "pubkey_mismatch" });
+  });
+
+  test("the current key recovering to itself is refused", async () => {
+    const result = await verifyRecoveryEvidence(
+      { ...recoveryInput(), newPubkey: vectors.old.nostrPubkeyHex, newRecordJws: vectors.old.jws },
       resolverFor(vectors.old.did),
     );
     expect(result).toEqual({ ok: false, detail: "pubkey_mismatch" });
   });
 
-  test("step 6: a domain still pointing at the OLD did has not been transferred", async () => {
+  test("a new record that does not claim the enrolled binding is refused", async () => {
     const result = await verifyRecoveryEvidence(
-      baseEvidence(),
-      resolverFor(vectors.old.did),
+      { ...recoveryInput(), newRecordJws: vectors.new.jwsWithoutBinding },
+      resolverFor(vectors.new.did),
     );
+    expect(result).toEqual({ ok: false, detail: "binding_not_claimed" });
+  });
+
+  test("a domain still pointing at the enrolled did has not been transferred", async () => {
+    const result = await verifyRecoveryEvidence(recoveryInput(), resolverFor(vectors.old.did));
     expect(result).toEqual({ ok: false, detail: "binding_not_transferred" });
   });
 
-  test("step 6: a domain pointing at an unrelated did is refused", async () => {
-    const result = await verifyRecoveryEvidence(
-      baseEvidence(),
-      resolverFor(vectors.unrelated.did),
-    );
+  test("a .well-known pointer alone is not enough: TXT only", async () => {
+    const result = await verifyRecoveryEvidence(recoveryInput(), resolverFor(null, vectors.new.did));
     expect(result).toEqual({ ok: false, detail: "binding_not_transferred" });
   });
 
-  test("step 6: no pointer at all is refused", async () => {
-    const result = await verifyRecoveryEvidence(baseEvidence(), resolverFor(null));
-    expect(result).toEqual({ ok: false, detail: "binding_not_transferred" });
-  });
-
-  test("step 6: an unreachable resolver denies rather than proceeding", async () => {
-    const result = await verifyRecoveryEvidence(
-      baseEvidence(),
-      unreachableResolver,
-    );
+  test("an unreachable resolver denies rather than proceeding", async () => {
+    const result = await verifyRecoveryEvidence(recoveryInput(), unreachableResolver);
     expect(result).toEqual({ ok: false, detail: "binding_unreachable" });
   });
 
-  test("step 6: conflicting TXT pointers fail closed instead of picking one", async () => {
+  test("conflicting TXT pointers fail closed instead of picking one", async () => {
     const conflicting: ResolverIO = {
       async dnsTxt() {
-        return {
-          ok: true,
-          records: [`"did=${vectors.new.did}"`, `"did=${vectors.unrelated.did}"`],
-        };
+        return { ok: true, records: [`"did=${vectors.new.did}"`, `"did=${vectors.unrelated.did}"`] };
       },
       async fetchText() {
         return { ok: true, value: null };
       },
     };
-    const result = await verifyRecoveryEvidence(baseEvidence(), conflicting);
+    const result = await verifyRecoveryEvidence(recoveryInput(), conflicting);
     expect(result).toEqual({ ok: false, detail: "binding_not_transferred" });
-  });
-
-  test("step 2: a tampered old record is refused", async () => {
-    const tampered = `${vectors.old.jws.slice(0, -4)}AAAA`;
-    const result = await verifyRecoveryEvidence(
-      { ...baseEvidence(), oldRecordJws: tampered },
-      resolverFor(vectors.new.did),
-    );
-    expect(result).toEqual({ ok: false, detail: "jws_invalid" });
   });
 
   test.each([
@@ -180,11 +207,41 @@ describe("verifyRecoveryEvidence — every denial path", () => {
     ["not-a-jws", "not three parts"],
     ["a.b.c", "garbage segments"],
     ["x".repeat(20_000), "over the size cap"],
-  ])("step 2: rejects %s old record (%s)", async (jws) => {
+  ])("rejects %s new record (%s)", async (jws) => {
     const result = await verifyRecoveryEvidence(
-      { ...baseEvidence(), oldRecordJws: jws },
+      { ...recoveryInput(), newRecordJws: jws },
       resolverFor(vectors.new.did),
     );
     expect(result).toEqual({ ok: false, detail: "jws_invalid" });
+  });
+});
+
+describe("enrollment storage format", () => {
+  test("round-trips", () => {
+    expect(parseEnrollment(serializeEnrollment(enrolled))).toEqual(enrolled);
+  });
+
+  test.each([null, "", "{", '{"id":"x"}', '{"id":"x","pubkey":"p","did":"d","domain":"Bad Domain"}'])(
+    "unreadable %p is no enrollment",
+    (raw) => {
+      expect(parseEnrollment(raw)).toBeNull();
+    },
+  );
+});
+
+describe("resolveDomainDidTxtOnly", () => {
+  test("never consults .well-known", async () => {
+    let fetched = false;
+    const io: ResolverIO = {
+      async dnsTxt() {
+        return { ok: false, error: "notFound" };
+      },
+      async fetchText() {
+        fetched = true;
+        return { ok: true, value: `did=${vectors.new.did}` };
+      },
+    };
+    expect(await resolveDomainDidTxtOnly(vectors.domain, io)).toEqual({ ok: false, error: "notFound" });
+    expect(fetched).toBe(false);
   });
 });

@@ -142,6 +142,12 @@ createdAt  integer NOT NULL
 
 ## 3.5 恢復:遺失助記詞後的重新綁定(G4)
 
+> **2026-12-10 改版(取代下方原設計的「舊紀錄」證據)。** 原設計讓申請者自己帶「舊 Page 紀錄」,只驗它是否由自己宣稱的 DID 簽、是否列出目前的 npub;任何人用新 DID 自簽一份就能接管任何名稱。現在改成:
+> 1. **事先登記** `POST /id/recovery`(NIP-98 由**目前持有人**簽):帶自己的 Page JWS(自身 DID 簽、唯一 `nostr:` 等於簽署者、含 `dns:<domain>`),且 `_did.<domain>` TXT 現在指向該 DID。D1 `nip05_handles.recovery_enrollment` 存 `{id, pubkey, did, domain}`;`{revoke:true}` 撤銷。登記綁 pubkey,名稱換人即失效。
+> 2. **復原** `POST /id/recover`(NIP-98 由**新** key 簽):`{name, newRecordJws, releaseName, consent}`。要求有效登記、新 DID ≠ 登記 DID、新紀錄唯一 `nostr:` = 簽署者且含登記網域、`_did.<domain>` **TXT(不接受 .well-known)** 現在指向新 DID。同一 batch 比對 pubkey + 登記原文 + 申請者要釋放的名稱,換 key 同時清 relays 與登記。
+> 3. 沒登記的名稱無法復原——伺服器沒有任何陌生人做不出的證據可驗。
+> 以下原文保留作歷史紀錄。
+
 ### 適用範圍 —— 先分清楚兩種「忘記」
 
 - **(A) 換手機/重裝,助記詞還在**:Nostr key 由 root 助記詞推導(`deriveSecp256k1Scalar(mnemonic, HKDF_INFO_NOSTR)`,app `src/nostr/userKey.ts`),同助記詞 ⇒ **同一個 npub**(已 pin 在 parity vector `derive.json` 的 `nostrPubkeyHex`)。handle 從未斷過,**本服務不需要任何動作**。
