@@ -1,5 +1,7 @@
 # PassKit Certificates
 
+> **Retired 2026-11-04.** PassKit signing was shut down with `airmeishi-backend` (62ac70b); no Worker reads these certificates and there is nothing to upload. This file is kept only as a record of how the old `.p12` was split.
+
 ## 文件說明
 
 - `pass.p12` - Apple Pass 證書 (PKCS#12 格式，原始文件)
@@ -32,16 +34,3 @@ openssl pkcs12 -in pass.p12 \
 curl -o AppleWWDRCAG4.cer https://www.apple.com/certificateauthority/AppleWWDRCAG4.cer
 openssl x509 -inform DER -in AppleWWDRCAG4.cer -out wwdr.pem
 ```
-
-## 部署使用
-
-部署時需要將證書轉為 base64 並設置為 Cloudflare secrets:
-
-```bash
-# 設置證書 secrets
-cat Certificates/passcert.pem | base64 | wrangler secret put PASS_CERT
-cat Certificates/passkey.pem | base64 | wrangler secret put PASS_KEY
-cat Certificates/wwdr.pem | base64 | wrangler secret put WWDR_CERT
-```
-
-詳見 `DEPLOYMENT.md`。

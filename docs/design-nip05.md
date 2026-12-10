@@ -175,16 +175,17 @@ createdAt  integer NOT NULL
 
 - **name 規則**(G1):lowercase 後必須符合 `^[a-z0-9]{3,30}$`;不含任何符號或 Unicode。NIP-05 identifier 全字 = `<name>@solidarity.gg>`;產品短網址 = `https://app.solidarity.gg/@<name>`。
 - **保留名單**(const 檔,code review 即可增修):`_`, `admin`, `administrator`, `root`, `solidarity`, `airmeishi`, `support`, `help`, `security`, `abuse`, `www`, `mail`, `postmaster`, `nostr`, `verify`, `verified`, `id`, `official`, `pay`, `billing`, `api`, `dev`, `team`, `staff`。
-- **Tombstone(取代 quarantine,G3)**:released 的 name **永久保留該列、永不重新分配**。原 pubkey 可**無限期** reclaim(register 同名 → 直接復活該列,不算改名);其他 pubkey 查 availability 恆得 `tombstoned`、register 恆得 409。這同時擋掉「註銷即被搶註冒充」,並讓 `/@name` 成為可印在名片上的短連結。
+- **Tombstone(取代 quarantine,G3)**:released 的 name **永久保留該列、永不重新分配**(例外見下一條 G3a)。原 pubkey 可**無限期** reclaim(register 同名 → 直接復活該列,不算改名);其他 pubkey 查 availability 恆得 `tombstoned`、register 恆得 409。這同時擋掉「註銷即被搶註冒充」,並讓 `/@name` 成為可印在名片上的短連結。
+- **7 天釋出(G3a,2026-11-11)**:pubkey 被抹成 `erased` 的列(帳號刪除 `DELETE /id/account`,或營運封鎖 `bun run block:nip05`)7 天內誰都不能註冊;7 天後任何 key 都能以 rebind 取得同一列,`rebind_generation` 加一,G5 永久提示。`ERASED_NAME_COOLDOWN_SECONDS`。
 - **改名頻率**:單一 pubkey 90 天內 name 實際變更 ≤ 1 次;首次註冊與同名冪等更新不算改名。
 - **IP 護欄**:全域已有 100/60s;`/id/register` 另有精確的 per-IP 限流:Durable Object `Nip05WriteLimiter`(5/60s sliding window,`src/lib/writeLimiter.ts`)。ratelimit binding 只是近似值,2026-11-04 實測線上從不回 429;zone 前面另有一條 WAF rate-limiting rule。
-- **資料保存**:audit 列保存 90 天後由 cron 清除(同意收據保留窗)。**`nip05_handles` 的列一律不刪**(G3 tombstone)—— cron 只清 audit。掛進現有 hourly cron(`src/schedules/index.ts`),與 inbox cleanup 並列、互不影響(單邊失敗不可拖垮另一邊)。
+- **資料保存**:audit 列保存 90 天後由 cron 清除(同意收據保留窗)。**`nip05_handles` 的列一律不刪**(G3 tombstone)—— cron 只清 audit。掛進 hourly cron(`src/schedules/index.ts`)。
 - **恢復頻率**:`/id/recover` 與 register 共用同一個 `Nip05WriteLimiter` 計數(5/60s per IP);單一 name 的 `rebindGeneration` 不設上限,但每次都永久累加且對外可見(G5)。
 
 ## 5. 部署(ops,不在 codex 範圍)
 
 - NIP-05 要求 nostr.json 在 identifier 網域本體 → zone route:`solidarity.gg/.well-known/nostr.json*` 與 `solidarity.gg/id/*` 指到本 worker(viewer 靜態頁不受影響,只切這兩個 path)。wrangler.jsonc 先加 `routes`(zone 未掛到帳號前 deploy 會失敗 — 屬 ops 確認項)。
-- `wrangler d1 migrations apply airmeishi_inbox`(沿用同一 D1 database)。
+- `wrangler d1 migrations apply solidarity_id --remote -c wrangler.nip05.jsonc`(`bun run deploy:nip05` 會先跑)。D1 是 creds.id 自己的 `solidarity_id`,binding 名 `ID_DB`;舊的 `airmeishi_inbox` 已刪,`0009` 移除了留在這裡的 `inbox` 表(creds-api #3)。
 - 無新 secret。
 
 ## 6. App / Web 端契約(後續任務,不在本 repo)
@@ -194,7 +195,8 @@ createdAt  integer NOT NULL
 - Viewer `HandleResolver` 接 nip05 lane(`app.solidarity.gg/@<name>` → `solidarity.gg` nostr.json/history → pubkey + relay hints → relay 取 profile → kind-0 `nip05` 雙向驗證)。舊 name 在 history 回傳有效 redirect 時導向 canonical name。
 - 分享與 QR 預設只推薦已註冊且雙向發布完成的短網址;自包含的長 fragment 只放「其他格式 / 離線備援」。
 - **`Nip05HandleResolver` 的 `matches` 只吃無點裸名**(G1):有點的一律讓給 atproto/ens/dns。加進 `DEFAULT_HANDLE_RESOLVERS` 後 `deeplink/parser.ts` 無需改動 —— `parseVerifiedHandleRoute` 已經是泛型走 registry。連帶要放寬 `apps/expo/src/scan/verifiedPageHandler.ts` 的 `VerifiedHandleBinding.scheme`(目前 `Exclude<HandleScheme,'nip05'>`)與 `meProfileModel.ts` 的 `HandleShareScheme`。
-- **G5 標記是 viewer 的硬需求**:解析 nip05 handle 時一併讀 `rebindGeneration`,`>= 1` 永久顯示「曾經重新綁定」,`reboundAt` 在 90 天內則徽章降 `stale`。**沒有這個標記就不要上線恢復功能** —— 那等於提供一條靜默的冒名管道。
+- **G5 標記是 viewer 的硬需求**:解析 nip05 handle 時一併讀 `rebindGeneration`,`>= 1` 永久顯示「這個名稱背後的金鑰換過」。**沒有這個標記就不要上線恢復功能** —— 那等於提供一條靜默的冒名管道。
+  - **Owner 決定(2026-12-09):不做 90 天徽章降級。** 新持有人照常拿一般徽章;永久提示保留,文案同時寫出兩種可能(本人換了金鑰,或 7 天釋出後由別人取得)—— creds-web `8d36c41`、creds-app 文案 PR。原本「`reboundAt` 90 天內降 `stale`」的設計作廢。
 - Web viewer 的 CSP `connect-src` 需加 `https://solidarity.gg`(跨源:頁面在 `app.solidarity.gg`,目錄在 apex),對應 §1.1 的 CORS `*`。
 
 ## 7. 驗證(本 repo)

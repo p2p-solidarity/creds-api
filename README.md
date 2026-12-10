@@ -15,14 +15,15 @@ creds is built to keep working if this server disappears: identities are keys on
 | **Root vault** `creds.id/vault/root` | Syncs your root identity between the app and the web. The key is wrapped on-device with a passkey (WebAuthn PRF) before upload. | Opaque ciphertext under a random locator, plus an optional owner index behind a hashed secret. Never a key, never a passkey. |
 | **NIP-05 directory** `name@creds.id` | Nostr identifiers for creds pages: `/.well-known/nostr.json`, plus register, availability, recover, release and history under `/id`. Writes are NIP-98-signed by the holder's key. | The public name → npub mapping (public by design) and an audit trail. |
 
-The Shoutouts inbox and PassKit signing (`airmeishi-backend`) were shut down on 2026-11-04; their D1 is deleted. Only a stub remains, see below.
+The Shoutouts inbox and PassKit signing (`airmeishi-backend`) were shut down on 2026-11-04; their D1 is deleted, and migration `0009` drops the unused `inbox` table from `solidarity_id`. Only a stub remains, see below.
 
 ### Account deletion
 
 Every delete must be signed by the account's own key — never a bearer secret or an email alone. Requests signed by the root did:key carry `X-Creds-Signature`: a compact ES256 JWS (`kid = <did>#0`) over `{aud: "creds.id", m: <method>, p: <path>, iat, jti}`, valid ±5 minutes and once (`jti` is stored in `signed_request_nonces`) — `src/lib/signedRequest.ts`.
 
 - `PUT /vault/root/:locator` (owned) and `PUT …/owner` need the owner secret **and** a signed request; the row records the signer as `owner_did`. `DELETE /vault/root/:locator` needs both too, from that same did (rows written before 2026-10-31 have no `owner_did` and fall back to the owner secret plus any valid signature).
-- `DELETE /id/account` (NIP-98 by the Nostr key, event id single-use): every name the pubkey ever held becomes a released tombstone with pubkey `erased`, and its audit rows are dropped. The rows stay so nobody else can ever register the name and impersonate the old page (G3); with the pubkey gone, the name is no longer linked to the person and can't be reclaimed, not even with the old key.
+- `DELETE /id/account` (NIP-98 by the Nostr key, event id single-use): every name the pubkey ever held becomes a released row with pubkey `erased`, and its audit rows are dropped. With the pubkey gone the name is no longer linked to the person, and not even the old key can reclaim it.
+  - **Seven-day release (G3a, `ERASED_NAME_COOLDOWN_SECONDS`):** for 7 days after the erase nobody can register the name (availability says `tombstoned`, register 409). After that anyone may claim it; the claim reuses the same row, so `rebind_generation` goes up by one and `/id/history` tells holders of old links that the key behind the name changed. An operator block (`bun run block:nip05 <name>`) does the same unlink and restarts the 7 days. A name released any other way (rename, plain release) stays tombstoned for everyone but its holder.
 - `DELETE /pro/binding` (signed by the did): the purchase ↔ did rows are deleted outright. The store subscription itself is cancelled in the App Store / Play, not here.
 - `POST /inbox/delete` on `airmeishi-backend.kidneyweakx.workers.dev`: app 2.0.0 still calls it, so the retired worker answers `{deleted: 0}` (nothing is held any more) and 410 to everything else. Delete the Worker once 2.0.0 is out of use.
 
@@ -34,7 +35,7 @@ Two Workers, one codebase, in different Cloudflare accounts (a Worker route can 
 
 | Worker | Entry | Config | D1 | Mounts |
 | --- | --- | --- | --- | --- |
-| `solidarity-id` | `src/nip05-worker.ts` | `wrangler.nip05.jsonc` | `solidarity_id` | root vault + Pro + NIP-05, routed on `creds.id` in front of the Pages site |
+| `solidarity-id` | `src/nip05-worker.ts` | `wrangler.nip05.jsonc` | `solidarity_id` (binding `ID_DB`) | root vault + Pro + NIP-05, routed on `creds.id` in front of the Pages site |
 | `airmeishi-backend` | `src/index.ts` | `wrangler.jsonc` | — | retired: the 2.0.0 `/inbox/delete` stub only |
 
 ```
