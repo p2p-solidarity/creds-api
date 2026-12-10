@@ -23,6 +23,7 @@ beforeEach(async () => {
       bind: (...bindings: unknown[]) => ({
         run: async () => ({ meta: { changes: sqlite.query(sql).run(...(bindings as never[])).changes } }),
         first: async () => sqlite.query(sql).get(...(bindings as never[])) ?? null,
+        all: async () => ({ results: sqlite.query(sql).all(...(bindings as never[])) }),
       }),
     }),
   };
@@ -132,6 +133,37 @@ describe("POST /pro/license/renew", () => {
     // DID's own row points at a purchase whose store key ('ios:1') is now bound elsewhere.
     sqlite.query("UPDATE pro_bindings SET purchase = '1' WHERE purchase_key = 'ios:9'").run();
     expect((await renew(signed(DID))).status).toBe(402);
+  });
+
+  // Codex review on #4: only the binding with the latest cached expiry was
+  // tried, so a refunded yearly plus an active monthly answered "ended".
+  test("any active binding of the did renews, not only the latest-expiring one", async () => {
+    sqlite.query("DELETE FROM pro_bindings WHERE did = ?").run(DID);
+    sqlite.query("INSERT INTO pro_bindings (purchase_key, did, product, expires_at, bound_at, purchase) VALUES ('ios:100', ?, 'pro.yearly', 9999999999, 0, '100')").run(DID);
+    sqlite.query("INSERT INTO pro_bindings (purchase_key, did, product, expires_at, bound_at, purchase) VALUES ('ios:200', ?, 'pro.monthly', 1, 0, '200')").run(DID);
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      storeCalls += 1;
+      const id = String(input).split("/").pop()!;
+      const info = { originalTransactionId: id, productId: id === "100" ? "pro.yearly" : "pro.monthly", bundleId: "kidneyweakx.airmeishi", expiresDate: (Date.now() / 1000 + 20 * 86_400) * 1000 };
+      // 100 was refunded (status 5), 200 is active.
+      return Response.json({ data: [{ lastTransactions: [{ status: id === "100" ? 5 : 1, signedTransactionInfo: jwsPayload(info) }] }] });
+    }) as unknown as typeof fetch;
+    const res = await renew(signed(DID));
+    expect(res.status).toBe(200);
+    expect(storeCalls).toBe(2);
+  });
+
+  test("an outage on any binding makes the answer retryable (503), not ended", async () => {
+    // The ended binding sorts first (later cached expiry); the one behind it is unreachable.
+    sqlite.query("UPDATE pro_bindings SET expires_at = 5, purchase = '1' WHERE purchase_key = 'ios:1'").run();
+    sqlite.query("INSERT INTO pro_bindings (purchase_key, did, product, expires_at, bound_at, purchase) VALUES ('ios:300', ?, 'pro.monthly', 1, 0, '300')").run(DID);
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const id = String(input).split("/").pop()!;
+      if (id === "300") return new Response("down", { status: 500 });
+      const info = { originalTransactionId: id, productId: "pro.yearly", bundleId: "kidneyweakx.airmeishi", expiresDate: (Date.now() / 1000 + 20 * 86_400) * 1000 };
+      return Response.json({ data: [{ lastTransactions: [{ status: 2, signedTransactionInfo: jwsPayload(info) }] }] });
+    }) as unknown as typeof fetch;
+    expect((await renew(signed(DID))).status).toBe(503);
   });
 
   test("only the pinned notary key, fresh, may ask", async () => {

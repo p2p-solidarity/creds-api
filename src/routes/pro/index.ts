@@ -30,6 +30,8 @@ import { readLimitedBody } from "../../lib/readLimitedBody";
 const AUDIENCE = "creds.id/pro/license";
 const REQUEST_WINDOW_SECONDS = 300;
 const REBIND_COOLDOWN_SECONDS = 30 * 86_400;
+/** A did rarely holds more than a couple of purchases; this caps store calls per renewal. */
+const MAX_RENEW_BINDINGS = 5;
 
 interface BindingRow {
   readonly did: string;
@@ -184,24 +186,30 @@ proRouter.post("/pro/license/renew", async (c) => {
   if (!signedByNotary) return c.json({ error: "invalid_signature" }, 401);
 
   const db = c.env.INBOX_DB;
-  const row = await db
-    .prepare("SELECT purchase_key, purchase FROM pro_bindings WHERE did = ? ORDER BY expires_at DESC LIMIT 1")
-    .bind(did)
-    .first<RenewRow>();
-  if (!row) return c.json({ error: "no_binding" }, 402);
-  const [platform, ...rest] = row.purchase_key.split(":");
-  const purchase = row.purchase ?? rest.join(":");
-  const store =
-    platform === "ios" ? await lookupAppStore(c.env, purchase, now) : platform === "android" ? await lookupPlay(c.env, purchase, now) : null;
-  if (store === null) return c.json({ error: "no_binding" }, 402);
-  if (!store.ok) {
-    const transient = store.error === "not_configured" || store.error === "store_unreachable";
-    return c.json({ error: store.error }, transient ? 503 : 402);
+  // Every purchase bound to this did, not only the one with the latest cached
+  // expiry: a refunded yearly can sort above an active monthly. "Ended" only
+  // when every binding says so; any transient lookup makes it retryable.
+  const rows = await db
+    .prepare("SELECT purchase_key, purchase FROM pro_bindings WHERE did = ? ORDER BY expires_at DESC LIMIT ?")
+    .bind(did, MAX_RENEW_BINDINGS)
+    .all<RenewRow>();
+  let transient = false;
+  for (const row of rows.results ?? []) {
+    const [platform, ...rest] = row.purchase_key.split(":");
+    const purchase = row.purchase ?? rest.join(":");
+    const store =
+      platform === "ios" ? await lookupAppStore(c.env, purchase, now) : platform === "android" ? await lookupPlay(c.env, purchase, now) : null;
+    if (store === null) continue;
+    if (!store.ok) {
+      if (store.error === "not_configured" || store.error === "store_unreachable") transient = true;
+      continue;
+    }
+    // The purchase moved to another did since (rebind): not this did's any more.
+    const bound = await db.prepare("SELECT did, bound_at FROM pro_bindings WHERE purchase_key = ?").bind(store.value.key).first<BindingRow>();
+    if (bound?.did !== did) continue;
+    await db.prepare("UPDATE pro_bindings SET expires_at = ? WHERE purchase_key = ?").bind(store.value.expiresAt, store.value.key).run();
+    const license = mintLicense(c.env.LICENSE_SIGNING_KEY, { sub: did, product: store.value.productId, storeExpiry: store.value.expiresAt }, now);
+    return c.json({ license });
   }
-  // The purchase moved to another did since (rebind): this did is done.
-  const bound = await db.prepare("SELECT did, bound_at FROM pro_bindings WHERE purchase_key = ?").bind(store.value.key).first<BindingRow>();
-  if (bound?.did !== did) return c.json({ error: "no_binding" }, 402);
-  await db.prepare("UPDATE pro_bindings SET expires_at = ? WHERE purchase_key = ?").bind(store.value.expiresAt, store.value.key).run();
-  const license = mintLicense(c.env.LICENSE_SIGNING_KEY, { sub: did, product: store.value.productId, storeExpiry: store.value.expiresAt }, now);
-  return c.json({ license });
+  return transient ? c.json({ error: "store_unreachable" }, 503) : c.json({ error: "no_binding" }, 402);
 });
