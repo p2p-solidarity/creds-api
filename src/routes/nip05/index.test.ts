@@ -320,8 +320,8 @@ describe("NIP-05 endpoints", () => {
     });
   });
 
-  test("refuses an oversized register or recover body before reading it all", async () => {
-    for (const path of ["/id/register", "/id/recover"]) {
+  test("refuses an oversized register body before reading it all", async () => {
+    for (const path of ["/id/register"]) {
       const url = `https://creds.id${path}`;
       const body = JSON.stringify({ name: "alicex", consent: true, pad: "x".repeat(40_000) });
       // Streamed with no Content-Length, so only the running byte count can stop it.
@@ -343,29 +343,17 @@ describe("NIP-05 endpoints", () => {
     }
   });
 
-  test("refuses recovery without evidence instead of falling back to a human", async () => {
+  test("recovery is off: /id/recover could move any name to a self-signed old record (audit V0)", async () => {
     const url = "https://creds.id/id/recover";
-    const body = JSON.stringify({
-      name: "alicex",
-      oldRecordJws: "not.a.jws",
-      newRecordJws: "not.a.jws",
-      binding: "dns:example.com",
-      consent: true,
-    });
+    const body = JSON.stringify({ name: "alicex", oldRecordJws: "a.b.c", newRecordJws: "a.b.c", binding: "dns:example.com", consent: true });
     const response = await fetchRoute(
       new Request(url, {
         method: "POST",
-        headers: {
-          authorization: authorization("POST", url, body),
-          "content-type": "application/json",
-        },
+        headers: { authorization: authorization("POST", url, body), "content-type": "application/json" },
         body,
       }),
     );
-    // No registration exists yet, so there is nothing to recover — and
-    // critically, no manual-review path to escalate into.
     expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({ error: "name_not_found" });
   });
 
   test("account erase unlinks every name of the pubkey but keeps them reserved", async () => {
