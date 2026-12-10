@@ -117,21 +117,26 @@ proRouter.post("/pro/license", async (c) => {
   }
 
   const db = c.env.INBOX_DB;
-  const existing = await db
-    .prepare("SELECT did, bound_at FROM pro_bindings WHERE purchase_key = ?")
-    .bind(store.value.key)
-    .first<BindingRow>();
-  if (existing && existing.did !== did && now - existing.bound_at < REBIND_COOLDOWN_SECONDS) {
-    return c.json({ error: "rebind_cooldown", retryAfter: existing.bound_at + REBIND_COOLDOWN_SECONDS }, 409);
-  }
-  const boundAt = existing && existing.did === did ? existing.bound_at : now;
-  await db
+  // One statement decides the cooldown and writes, so two first binds racing
+  // for the same purchase can't both win: the loser's conflict update matches
+  // no row. Same did keeps its bound_at; another did only after the cooldown.
+  const written = await db
     .prepare(
       "INSERT INTO pro_bindings (purchase_key, did, product, expires_at, bound_at, purchase) VALUES (?, ?, ?, ?, ?, ?) " +
-        "ON CONFLICT(purchase_key) DO UPDATE SET did = excluded.did, product = excluded.product, expires_at = excluded.expires_at, bound_at = excluded.bound_at, purchase = excluded.purchase",
+        "ON CONFLICT(purchase_key) DO UPDATE SET did = excluded.did, product = excluded.product, expires_at = excluded.expires_at, purchase = excluded.purchase, " +
+        "bound_at = CASE WHEN pro_bindings.did = excluded.did THEN pro_bindings.bound_at ELSE excluded.bound_at END " +
+        "WHERE pro_bindings.did = excluded.did OR pro_bindings.bound_at <= ?",
     )
-    .bind(store.value.key, did, store.value.productId, store.value.expiresAt, boundAt, p["purchase"])
+    .bind(store.value.key, did, store.value.productId, store.value.expiresAt, now, p["purchase"], now - REBIND_COOLDOWN_SECONDS)
     .run();
+  if ((written.meta.changes ?? 0) === 0) {
+    const holder = await db
+      .prepare("SELECT did, bound_at FROM pro_bindings WHERE purchase_key = ?")
+      .bind(store.value.key)
+      .first<BindingRow>();
+    const retryAfter = (holder?.bound_at ?? now) + REBIND_COOLDOWN_SECONDS;
+    return c.json({ error: "rebind_cooldown", retryAfter }, 409);
+  }
 
   const license = mintLicense(c.env.LICENSE_SIGNING_KEY, { sub: did, product: store.value.productId, storeExpiry: store.value.expiresAt }, now);
   return c.json({ license });
