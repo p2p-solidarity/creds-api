@@ -27,7 +27,7 @@ beforeEach(async () => {
       }),
     }),
   };
-  env = { INBOX_DB: db } as unknown as CloudflareBindings;
+  env = { ID_DB: db } as unknown as CloudflareBindings;
   const insert = sqlite.query("INSERT INTO pro_bindings (purchase_key, did, product, expires_at, bound_at) VALUES (?, ?, 'p', 0, 0)");
   insert.run("ios:1", didKeyFromScalar(SCALAR));
   insert.run("ios:2", didKeyFromScalar(OTHER));

@@ -64,14 +64,14 @@ proRouter.get("/pro/issuers", (c) => {
  * never outlives 7 days.
  */
 proRouter.delete("/pro/binding", async (c) => {
-  const signed = await verifySignedRequest(c.env.INBOX_DB, {
+  const signed = await verifySignedRequest(c.env.ID_DB, {
     header: c.req.header(SIGNED_REQUEST_HEADER),
     method: "DELETE",
     path: "/pro/binding",
     nowSeconds: Math.floor(Date.now() / 1000),
   });
   if (!signed.ok) return c.json({ error: signed.error }, signed.error === "missing" ? 400 : 401);
-  const deleted = await c.env.INBOX_DB.prepare("DELETE FROM pro_bindings WHERE did = ?").bind(signed.did).run();
+  const deleted = await c.env.ID_DB.prepare("DELETE FROM pro_bindings WHERE did = ?").bind(signed.did).run();
   return c.json({ deleted: deleted.meta.changes ?? 0 });
 });
 
@@ -116,7 +116,7 @@ proRouter.post("/pro/license", async (c) => {
     return c.json({ error: store.error }, status);
   }
 
-  const db = c.env.INBOX_DB;
+  const db = c.env.ID_DB;
   const existing = await db
     .prepare("SELECT did, bound_at FROM pro_bindings WHERE purchase_key = ?")
     .bind(store.value.key)
@@ -185,7 +185,7 @@ proRouter.post("/pro/license/renew", async (c) => {
   });
   if (!signedByNotary) return c.json({ error: "invalid_signature" }, 401);
 
-  const db = c.env.INBOX_DB;
+  const db = c.env.ID_DB;
   // Every purchase bound to this did, not only the one with the latest cached
   // expiry: a refunded yearly can sort above an active monthly. "Ended" only
   // when every binding says so; any transient lookup makes it retryable.

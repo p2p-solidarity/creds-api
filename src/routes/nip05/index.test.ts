@@ -102,7 +102,7 @@ beforeEach(async () => {
     value: { default: new MemoryCache() },
   });
   env = {
-    INBOX_DB: new TestD1Database(sqlite) as unknown as D1Database,
+    ID_DB: new TestD1Database(sqlite) as unknown as D1Database,
     NIP05_WRITE_LIMITER: {
       idFromName: (name: string) => name,
       get: () => ({ fetch: async () => Response.json({ allowed: true }) }),

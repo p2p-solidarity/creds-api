@@ -78,7 +78,7 @@ export const recoveryHandler = async (c: Context<{ Bindings: CloudflareBindings 
   }
 
   try {
-    const stored = await setRecoveryEnrollment(c.env.INBOX_DB, {
+    const stored = await setRecoveryEnrollment(c.env.ID_DB, {
       name: body.name,
       pubkey: signer,
       value,

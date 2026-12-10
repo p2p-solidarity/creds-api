@@ -61,11 +61,9 @@
 	},
 	"d1_databases": [
 		{
-			// Binding name is what the shared repository code reads; the database
-			// itself is the directory's own (only `nip05_*` tables are used —
-			// `drizzle/0000_inbox.sql` also creates an inbox table here that this
-			// worker never touches).
-			"binding": "INBOX_DB",
+			// The directory's own D1: nip05_*, root vault, Pro bindings, signed-request
+			// nonces. The old inbox table is dropped by 0009 (creds-api #3).
+			"binding": "ID_DB",
 			"database_name": "solidarity_id",
 			"database_id": "08f6a10c-742f-41d2-8094-b91f7beed484",
 			"migrations_dir": "drizzle"

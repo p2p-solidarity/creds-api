@@ -8,8 +8,8 @@ export interface CloudflareBindings {
   /** One Durable Object per client IP for `/id/register` + `/id/recover`. */
   NIP05_WRITE_LIMITER: DurableObjectNamespace;
 
-  // The creds.id D1 (`solidarity_id`); the binding name predates the split.
-  INBOX_DB: D1Database;
+  // The creds.id D1 (`solidarity_id`): directory, root vault, Pro, signed-request nonces.
+  ID_DB: D1Database;
 
   // creds Pro license bridge (airmeishi docs/ref/09) — creds.id worker only.
   /** Hex P-256 scalar of the license signing key (scripts/license-key.ts). */
