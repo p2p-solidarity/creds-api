@@ -116,7 +116,7 @@ function unauthorized(c: RootVaultContext) {
  * alone is a bearer — it lists and renames, but can't decide who may delete.
  */
 async function signer(c: RootVaultContext, path: string): Promise<string | null> {
-  const signed = await verifySignedRequest(c.env.INBOX_DB, {
+  const signed = await verifySignedRequest(c.env.ID_DB, {
     header: c.req.header(SIGNED_REQUEST_HEADER),
     method: c.req.method,
     path,
@@ -182,7 +182,7 @@ export const rootVaultRouter = new Hono<{ Bindings: CloudflareBindings }>()
   .get("/vault/root", async (c) => {
     const owner = ownerHash(c);
     if (typeof owner !== "string") return unauthorized(c);
-    const rows = await c.env.INBOX_DB.prepare(
+    const rows = await c.env.ID_DB.prepare(
       `SELECT locator, meta, created_at FROM root_vaults
        WHERE owner = ? ORDER BY created_at ASC LIMIT ?`,
     )
@@ -228,7 +228,7 @@ export const rootVaultRouter = new Hono<{ Bindings: CloudflareBindings }>()
     const meta = body.meta ?? null;
     const record = { v: body.v, ciphertext: body.ciphertext };
 
-    const count = await c.env.INBOX_DB.prepare(
+    const count = await c.env.ID_DB.prepare(
       "SELECT COUNT(*) AS n FROM root_vaults WHERE owner = ? AND locator <> ?",
     )
       .bind(owner, locator)
@@ -238,7 +238,7 @@ export const rootVaultRouter = new Hono<{ Bindings: CloudflareBindings }>()
     }
 
     const createdAt = Math.floor(Date.now() / 1_000);
-    const insert = await c.env.INBOX_DB.prepare(
+    const insert = await c.env.ID_DB.prepare(
       `INSERT OR IGNORE INTO root_vaults (locator, version, ciphertext, created_at, owner, meta, owner_did)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     )
@@ -249,7 +249,7 @@ export const rootVaultRouter = new Hono<{ Bindings: CloudflareBindings }>()
       return c.json(record, 201, noStoreHeaders());
     }
 
-    const existing = await c.env.INBOX_DB.prepare(
+    const existing = await c.env.ID_DB.prepare(
       "SELECT version, ciphertext, owner, meta, owner_did FROM root_vaults WHERE locator = ?",
     )
       .bind(locator)
@@ -271,7 +271,7 @@ export const rootVaultRouter = new Hono<{ Bindings: CloudflareBindings }>()
       return c.json({ error: "invalid_locator" }, 400, noStoreHeaders());
     }
 
-    const row = await c.env.INBOX_DB.prepare(
+    const row = await c.env.ID_DB.prepare(
       "SELECT version, ciphertext FROM root_vaults WHERE locator = ?",
     )
       .bind(locator)
@@ -290,7 +290,7 @@ export const rootVaultRouter = new Hono<{ Bindings: CloudflareBindings }>()
     if (typeof owner !== "string") return unauthorized(c);
     const body = await readMetaBody(c);
     if (!body.ok) return body.response;
-    const updated = await c.env.INBOX_DB.prepare(
+    const updated = await c.env.ID_DB.prepare(
       "UPDATE root_vaults SET meta = ? WHERE locator = ? AND owner = ?",
     )
       .bind(body.meta, locator, owner)
@@ -315,7 +315,7 @@ export const rootVaultRouter = new Hono<{ Bindings: CloudflareBindings }>()
     if (did === null) return unauthorized(c);
     const body = await readMetaBody(c, locator);
     if (!body.ok) return body.response;
-    const claimed = await c.env.INBOX_DB.prepare(
+    const claimed = await c.env.ID_DB.prepare(
       `UPDATE root_vaults SET owner = ?, meta = ?, owner_did = ?
        WHERE locator = ? AND (owner IS NULL OR owner = ?) AND (owner_did IS NULL OR owner_did = ?)`,
     )
@@ -333,7 +333,7 @@ export const rootVaultRouter = new Hono<{ Bindings: CloudflareBindings }>()
     const did = await signer(c, `/vault/root/${locator}`);
     if (did === null) return unauthorized(c);
     // A row from before owner_did existed has only its owner secret to go on.
-    const deleted = await c.env.INBOX_DB.prepare(
+    const deleted = await c.env.ID_DB.prepare(
       "DELETE FROM root_vaults WHERE locator = ? AND owner = ? AND (owner_did = ? OR owner_did IS NULL)",
     )
       .bind(locator, owner, did)

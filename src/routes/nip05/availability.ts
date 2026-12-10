@@ -60,7 +60,7 @@ export const availabilityHandler = async (c: Context<{ Bindings: CloudflareBindi
 
   try {
     const state = await getStoredNameState(
-      c.env.INBOX_DB,
+      c.env.ID_DB,
       validation.name,
       Math.floor(Date.now() / 1000),
     );

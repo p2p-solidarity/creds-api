@@ -79,7 +79,7 @@ export const recoveryHandler = async (c: Context<{ Bindings: CloudflareBindings 
   }
 
   try {
-    const stored = await setRecoveryEnrollment(c.env.INBOX_DB, {
+    const stored = await setRecoveryEnrollment(c.env.ID_DB, {
       name: body.name,
       pubkey: signer,
       value,
@@ -114,7 +114,7 @@ export const recoveryStatusHandler = async (c: Context<{ Bindings: CloudflareBin
   const validation = validateNip05Name(c.req.query("name") ?? "");
   if (!validation.valid) return c.json({ error: "name_not_found" }, 404, headers);
   try {
-    const state = await getActiveRecoveryState(c.env.INBOX_DB, validation.name);
+    const state = await getActiveRecoveryState(c.env.ID_DB, validation.name);
     if (state === null) return c.json({ error: "name_not_found" }, 404, headers);
     const enrollment = parseEnrollment(state.enrollment);
     const live = enrollment !== null && enrollment.pubkey === state.pubkey.toLowerCase();
