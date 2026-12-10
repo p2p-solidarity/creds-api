@@ -108,6 +108,29 @@ export async function resolveDomainDid(
   }
 }
 
+/**
+ * Recovery's resolver: `_did.<domain>` TXT and nothing else. Recovery and its
+ * enrollment never fall back to `https://<domain>/.well-known/did`: TXT write
+ * access is the one credential both steps name, and the fallback would let
+ * anyone who can serve a file on the host (a CDN path, a shared host) speak
+ * for the domain (audit 2026-12-10).
+ */
+export async function resolveDomainDidTxtOnly(
+  domain: string,
+  io: ResolverIO,
+): Promise<DomainDidResolution> {
+  if (!isValidBindingDomain(domain)) return { ok: false, error: "invalidDomain" };
+  try {
+    const txt = await io.dnsTxt(`_did.${domain}`);
+    if (!txt.ok) return { ok: false, error: txt.error };
+    const pointer = parseDidPointerRecords(txt.records);
+    if (pointer.ok) return { ok: true, did: pointer.did };
+    return { ok: false, error: pointer.error === "conflictingRecords" ? "malformed" : "notFound" };
+  } catch {
+    return { ok: false, error: "unreachable" };
+  }
+}
+
 interface DohAnswer {
   readonly type?: number;
   readonly data?: string;

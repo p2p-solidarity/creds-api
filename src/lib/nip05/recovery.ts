@@ -1,39 +1,40 @@
 /**
  * Handle recovery (design §3.5 / G4) — purely cryptographic, no admin path.
  *
+ * ── What changed on 2026-12-10 ─────────────────────────────────────────────
+ * The first design accepted an "old record" the APPLICANT supplied and only
+ * checked that it verified under the did it named itself and listed the
+ * stored npub. Anyone can sign such a record with a fresh did, so anyone
+ * with a domain could take over any name. Recovery now trusts only an
+ * ENROLLMENT the holder made with their live Nostr key (`/id/recovery`):
+ * their Page record (root-signed, naming that same npub and `dns:<domain>`)
+ * plus a `_did.<domain>` TXT pointing at that record's did. The enrollment is
+ * bound to the pubkey that made it, so it dies with any change of holder.
+ * Users who never enrolled cannot recover — by design: there is no evidence
+ * the server could check that a stranger couldn't also produce.
+ *
  * ── Why there is no manual override ────────────────────────────────────────
  * Any human-approved recovery is a backdoor around the key, and the viewer's
- * bidirectional check CANNOT catch it: once a name is repointed at an
- * attacker's pubkey, the attacker's own kind-0 declares the same identifier,
- * both directions agree, and the green tick is issued. The bidirectional
- * check only proves the CURRENT binding is self-consistent — never that it is
- * still the same person. So when the evidence below is unavailable, the
- * answer is refusal, and the name stays tombstoned forever.
- *
- * ── Why this needs no stored user data ─────────────────────────────────────
- * The applicant supplies the old record themselves (from a relay, from a
- * contact who saved them, or from the fragment QR printed on their own
- * business card). The `pubkey` column we ALREADY store is what makes a
- * supplied record unforgeable — see step 3. We deliberately do not keep a
- * `name → external bindings` snapshot table: that would start accumulating
- * user data and break §0.3.
+ * bidirectional check cannot catch it: once a name is repointed at an
+ * attacker's pubkey, both directions agree. When the evidence below is
+ * unavailable, the answer is refusal.
  *
  * ── Why a new record is required, not just a new npub ──────────────────────
- * The root DID is P-256 and the Nostr key is secp256k1. Same seed, different
- * curves — NEITHER derives from the other. So proving "the domain now points
- * at me" (a DID-level fact) and "I signed this request" (an npub-level fact)
- * needs both keys to participate: the new record is signed by the new DID and
- * claims the new npub, while the NIP-98 envelope is signed by that same npub.
+ * The root DID is P-256 and the Nostr key is secp256k1; neither derives from
+ * the other. "The domain now points at me" is a DID-level fact and "I signed
+ * this request" an npub-level one, so the new record (signed by the new did,
+ * naming the new npub) ties the two together.
  */
 import { verifyCompact } from "./jws";
 import { npubToHex } from "./npub";
-import { resolveDomainDid, type ResolverIO } from "./dnsBinding";
+import { isValidBindingDomain, resolveDomainDidTxtOnly, type ResolverIO } from "./dnsBinding";
 import { MAX_OLD_RECORD_JWS_BYTES } from "./constants";
 
 const DNS_BINDING_PREFIX = "dns:";
 const NOSTR_CLAIM_PREFIX = "nostr:";
 
 export type RecoveryDenialDetail =
+  | "not_enrolled"
   | "jws_invalid"
   | "pubkey_mismatch"
   | "binding_not_claimed"
@@ -44,17 +45,42 @@ export type RecoveryVerification =
   | { ok: true; newDid: string }
   | { ok: false; detail: RecoveryDenialDetail };
 
-export interface RecoveryEvidence {
-  /** The name being recovered, already validated and lowercased. */
-  readonly name: string;
-  /** Whatever the directory currently has bound to `name` (64-hex). */
-  readonly storedPubkey: string;
-  /** The NIP-98 signer — the applicant's NEW Nostr pubkey (64-hex). */
-  readonly newPubkey: string;
-  readonly oldRecordJws: string;
-  readonly newRecordJws: string;
-  /** `dns:<domain>` — the binding the OLD record claimed. */
-  readonly binding: string;
+/** What `/id/recovery` stores on the name's row (`recovery_enrollment`). */
+export interface RecoveryEnrollment {
+  /** Fresh per enrollment, so a recover request only commits against the one it read. */
+  readonly id: string;
+  /** The holder that enrolled; any other holder of the row makes it void. */
+  readonly pubkey: string;
+  readonly did: string;
+  readonly domain: string;
+}
+
+export function serializeEnrollment(enrollment: RecoveryEnrollment): string {
+  return JSON.stringify({
+    id: enrollment.id,
+    pubkey: enrollment.pubkey,
+    did: enrollment.did,
+    domain: enrollment.domain,
+  });
+}
+
+export function parseEnrollment(raw: string | null): RecoveryEnrollment | null {
+  if (raw === null || raw.length === 0) return null;
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown>;
+    const { id, pubkey, did, domain } = v;
+    if (
+      typeof id !== "string" || id.length === 0 ||
+      typeof pubkey !== "string" || !/^[0-9a-f]{64}$/.test(pubkey) ||
+      typeof did !== "string" || !did.startsWith("did:") ||
+      typeof domain !== "string" || !isValidBindingDomain(domain)
+    ) {
+      return null;
+    }
+    return { id, pubkey, did, domain };
+  } catch {
+    return null;
+  }
 }
 
 interface ParsedRecord {
@@ -124,67 +150,70 @@ export function parseBindingDomain(binding: string): string | null {
   return domain.length === 0 ? null : domain;
 }
 
+function resolutionDenial(error: string): RecoveryDenialDetail {
+  return error === "unreachable" ? "binding_unreachable" : "binding_not_transferred";
+}
+
 /**
- * Steps 2–6 of design §3.5 (step 1, the NIP-98 envelope, is enforced by the
- * route before this runs). Every failure is a denial; there is no partial
- * credit and no caller-supplied override.
+ * Enrollment (`/id/recovery`, NIP-98 by the CURRENT holder `signer`): the
+ * holder's own Page record names `signer` and `dns:<domain>`, and the
+ * domain's TXT points at that record's did right now.
+ */
+export async function verifyEnrollmentEvidence(
+  input: { readonly signer: string; readonly recordJws: string; readonly binding: string },
+  io: ResolverIO,
+): Promise<{ ok: true; did: string; domain: string } | { ok: false; detail: RecoveryDenialDetail }> {
+  const domain = parseBindingDomain(input.binding);
+  if (domain === null) return { ok: false, detail: "binding_not_claimed" };
+  const record = parseRecord(input.recordJws);
+  if (record === null) return { ok: false, detail: "jws_invalid" };
+  if (claimedNostrPubkey(record) !== input.signer.toLowerCase()) {
+    return { ok: false, detail: "pubkey_mismatch" };
+  }
+  if (!record.alsoKnownAs.includes(`${DNS_BINDING_PREFIX}${domain}`)) {
+    return { ok: false, detail: "binding_not_claimed" };
+  }
+  const resolved = await resolveDomainDidTxtOnly(domain, io);
+  if (!resolved.ok) return { ok: false, detail: resolutionDenial(resolved.error) };
+  if (resolved.did !== record.did) return { ok: false, detail: "binding_not_transferred" };
+  return { ok: true, did: record.did, domain };
+}
+
+/**
+ * Recovery (`/id/recover`, NIP-98 by the NEW key `newPubkey`): the name's
+ * current holder enrolled `enrollment`; the new record (new did ≠ enrolled
+ * did) names `newPubkey` and the enrolled domain; and that domain's TXT now
+ * points at the new did — only someone with the domain's DNS can do that.
  */
 export async function verifyRecoveryEvidence(
-  evidence: RecoveryEvidence,
+  input: {
+    readonly storedPubkey: string;
+    readonly enrollment: RecoveryEnrollment | null;
+    readonly newPubkey: string;
+    readonly newRecordJws: string;
+  },
   io: ResolverIO,
 ): Promise<RecoveryVerification> {
-  const domain = parseBindingDomain(evidence.binding);
-  if (domain === null) return { ok: false, detail: "binding_not_claimed" };
-
-  // Step 2 — the old record is authentic under its own DID.
-  const oldRecord = parseRecord(evidence.oldRecordJws);
-  if (oldRecord === null) return { ok: false, detail: "jws_invalid" };
-
-  // Step 3 — THE ANCHOR. The old record names the very pubkey the directory
-  // still has bound to this name. Without this, anyone could submit any
-  // well-formed record and claim any name.
-  const oldNostr = claimedNostrPubkey(oldRecord);
-  if (oldNostr === null || oldNostr !== evidence.storedPubkey.toLowerCase()) {
-    return { ok: false, detail: "pubkey_mismatch" };
+  const enrollment = input.enrollment;
+  if (enrollment === null || enrollment.pubkey !== input.storedPubkey.toLowerCase()) {
+    return { ok: false, detail: "not_enrolled" };
   }
-
-  // Step 4 — the old record actually claimed this binding.
-  if (!oldRecord.alsoKnownAs.includes(`${DNS_BINDING_PREFIX}${domain}`)) {
-    return { ok: false, detail: "binding_not_claimed" };
-  }
-
-  // Step 5 — the new record is authentic and belongs to the NIP-98 signer,
-  // and re-claims the same binding (so the recovered page is immediately
-  // bidirectionally consistent, exactly as the badge rules require).
-  const newRecord = parseRecord(evidence.newRecordJws);
+  const newRecord = parseRecord(input.newRecordJws);
   if (newRecord === null) return { ok: false, detail: "jws_invalid" };
   const newNostr = claimedNostrPubkey(newRecord);
-  if (newNostr === null || newNostr !== evidence.newPubkey.toLowerCase()) {
+  if (
+    newNostr === null ||
+    newNostr !== input.newPubkey.toLowerCase() ||
+    newNostr === enrollment.pubkey ||
+    newRecord.did === enrollment.did
+  ) {
     return { ok: false, detail: "pubkey_mismatch" };
   }
-  if (newRecord.did === oldRecord.did) {
-    // Same DID means the key was never lost; this is a rename, not a
-    // recovery, and must go through /id/register's own rules instead.
-    return { ok: false, detail: "pubkey_mismatch" };
-  }
-  if (!newRecord.alsoKnownAs.includes(`${DNS_BINDING_PREFIX}${domain}`)) {
+  if (!newRecord.alsoKnownAs.includes(`${DNS_BINDING_PREFIX}${enrollment.domain}`)) {
     return { ok: false, detail: "binding_not_claimed" };
   }
-
-  // Step 6 — the domain itself now points at the new DID.
-  const resolved = await resolveDomainDid(domain, io);
-  if (!resolved.ok) {
-    return {
-      ok: false,
-      detail:
-        resolved.error === "unreachable"
-          ? "binding_unreachable"
-          : "binding_not_transferred",
-    };
-  }
-  if (resolved.did !== newRecord.did) {
-    return { ok: false, detail: "binding_not_transferred" };
-  }
-
+  const resolved = await resolveDomainDidTxtOnly(enrollment.domain, io);
+  if (!resolved.ok) return { ok: false, detail: resolutionDenial(resolved.error) };
+  if (resolved.did !== newRecord.did) return { ok: false, detail: "binding_not_transferred" };
   return { ok: true, newDid: newRecord.did };
 }

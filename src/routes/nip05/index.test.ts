@@ -8,6 +8,7 @@ import { canonicalizeNip98Url } from "../../lib/nip05/auth";
 import type { CloudflareBindings } from "../../types/bindings";
 import { NONCE_TABLE_SQL } from "../../testing/signRequest";
 import { nip05Router } from "./index";
+import recoveryVectors from "../../lib/nip05/vectors/recovery.json";
 
 class TestPreparedStatement {
   constructor(
@@ -86,6 +87,9 @@ beforeEach(async () => {
     new URL("../../../drizzle/0001_nip05.sql", import.meta.url),
   ).text();
   sqlite.exec(migration);
+  sqlite.exec(
+    await Bun.file(new URL("../../../drizzle/0008_nip05_recovery_enrollment.sql", import.meta.url)).text(),
+  );
   sqlite.exec(NONCE_TABLE_SQL);
 
   currentTime = START_TIME;
@@ -343,17 +347,94 @@ describe("NIP-05 endpoints", () => {
     }
   });
 
-  test("recovery is off: /id/recover could move any name to a self-signed old record (audit V0)", async () => {
+  test("regression 2026-12-10: the audit's takeover — a self-signed old record listing the victim's npub — moves nothing", async () => {
+    // The victim holds `alicex` under the npub the vector's old record names.
+    // The attacker brings that record (validly self-signed by ITS OWN did,
+    // listing the victim's npub and a domain) exactly as the 2026-12-09 route
+    // accepted it, and points the domain's TXT at their new did.
+    sqlite
+      .query(
+        `INSERT INTO nip05_handles (name, pubkey, relays, status, created_at, updated_at, rebind_generation)
+         VALUES ('alicex', ?, '[]', 'active', ?, ?, 0)`,
+      )
+      .run(recoveryVectors.old.nostrPubkeyHex, START_TIME, START_TIME);
+    const attacker = Uint8Array.from({ length: 32 }, (_, index) => (index === 31 ? 3 : 0));
     const url = "https://creds.id/id/recover";
-    const body = JSON.stringify({ name: "alicex", oldRecordJws: "a.b.c", newRecordJws: "a.b.c", binding: "dns:example.com", consent: true });
+    const body = JSON.stringify({
+      name: "alicex",
+      oldRecordJws: recoveryVectors.old.jws,
+      newRecordJws: recoveryVectors.new.jws,
+      binding: `dns:${recoveryVectors.domain}`,
+      consent: true,
+    });
     const response = await fetchRoute(
       new Request(url, {
         method: "POST",
-        headers: { authorization: authorization("POST", url, body), "content-type": "application/json" },
+        headers: { authorization: authorization("POST", url, body, attacker), "content-type": "application/json" },
         body,
       }),
     );
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "recovery_denied", detail: "not_enrolled" });
+    const row = sqlite
+      .query("SELECT pubkey, rebind_generation FROM nip05_handles WHERE name = 'alicex'")
+      .get() as { pubkey: string; rebind_generation: number };
+    expect(row).toEqual({ pubkey: recoveryVectors.old.nostrPubkeyHex, rebind_generation: 0 });
+  });
+
+  test("regression 2026-12-10: a stranger can't recover or enroll someone else's name", async () => {
+    const registerUrl = "https://creds.id/id/register";
+    const registerBody = JSON.stringify({ name: "alicex", consent: true });
+    const registered = await fetchRoute(
+      new Request(registerUrl, {
+        method: "POST",
+        headers: { authorization: authorization("POST", registerUrl, registerBody), "content-type": "application/json" },
+        body: registerBody,
+      }),
+    );
+    expect(registered.status).toBe(200);
+    const attacker = Uint8Array.from({ length: 32 }, (_, index) => (index === 31 ? 2 : 0));
+
+    // The old attack needed no enrollment; now the name has none, so nothing the applicant brings counts.
+    const recoverUrl = "https://creds.id/id/recover";
+    const recoverBody = JSON.stringify({ name: "alicex", newRecordJws: recoveryVectors.new.jws, consent: true });
+    const recovered = await fetchRoute(
+      new Request(recoverUrl, {
+        method: "POST",
+        headers: { authorization: authorization("POST", recoverUrl, recoverBody, attacker), "content-type": "application/json" },
+        body: recoverBody,
+      }),
+    );
+    expect(recovered.status).toBe(403);
+    expect(await recovered.json()).toEqual({ error: "recovery_denied", detail: "not_enrolled" });
+
+    // Only the holder can touch the enrollment.
+    const enrollUrl = "https://creds.id/id/recovery";
+    const revokeBody = JSON.stringify({ name: "alicex", revoke: true, consent: true });
+    const byStranger = await fetchRoute(
+      new Request(enrollUrl, {
+        method: "POST",
+        headers: { authorization: authorization("POST", enrollUrl, revokeBody, attacker), "content-type": "application/json" },
+        body: revokeBody,
+      }),
+    );
+    expect(byStranger.status).toBe(403);
+    expect(await byStranger.json()).toEqual({ error: "not_holder" });
+
+    const holderAuth = authorization("POST", enrollUrl, revokeBody);
+    const byHolder = await fetchRoute(
+      new Request(enrollUrl, { method: "POST", headers: { authorization: holderAuth, "content-type": "application/json" }, body: revokeBody }),
+    );
+    expect(byHolder.status).toBe(200);
+    expect(await byHolder.json()).toEqual({ name: "alicex", enrolled: false, domain: null });
+
+    const replayed = await fetchRoute(
+      new Request(enrollUrl, { method: "POST", headers: { authorization: holderAuth, "content-type": "application/json" }, body: revokeBody }),
+    );
+    expect(replayed.status).toBe(401);
+
+    const directory = await fetchRoute(new Request("https://creds.id/.well-known/nostr.json?name=alicex"));
+    expect(((await directory.json()) as { names: Record<string, string> }).names.alicex).toBe(PUBKEY);
   });
 
   test("account erase unlinks every name of the pubkey but keeps them reserved", async () => {
