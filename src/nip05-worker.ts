@@ -14,9 +14,8 @@ export { Nip05WriteLimiter } from "./lib/writeLimiter";
  *
  * Deployed with `wrangler.nip05.jsonc` into the Cloudflare account that owns
  * the creds.id zone (a Worker route can only be attached from the
- * account the zone lives in). The retired inbox / PassKit worker
- * (`src/index.ts`) is only an account-deletion stub now. The root vault, Pro
- * and nip05 routers and the audit cleanup cron are mounted here.
+ * account the zone lives in). The root vault, Pro and nip05 routers
+ * and the audit cleanup cron are mounted here.
  * `bun run deploy:nip05` does the whole thing.
  */
 const app = new OpenAPIHono<{ Bindings: CloudflareBindings }>();

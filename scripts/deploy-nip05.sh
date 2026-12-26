@@ -9,9 +9,7 @@
 # Needs a `wrangler login` session with access to that account.
 #
 # Every wrangler call carries `-c wrangler.nip05.jsonc`: wrangler takes the
-# account from the config file it is given (CLOUDFLARE_ACCOUNT_ID alone does
-# NOT redirect `d1` commands away from the default wrangler.jsonc), and the
-# inbox / PassKit worker's config points at a different account.
+# account from the config file it is given, and there is no default one.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
