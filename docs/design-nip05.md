@@ -26,7 +26,7 @@
   - 時鐘用 `updated_at` 而非 `released_at`:erase 用 COALESCE 保留舊的 `released_at`(多年前改名留下的舊名),用它算會一刪就被搶。
 - **G4 恢復機制純密碼學驗證、無 admin 後門**(見 §3.5):**不存在任何人工核准端點**,證據為零時一律拒絕。
   - 理由:任何人工恢復路徑都是繞過金鑰的後門,而 viewer 的雙向驗證**結構上擋不住它** —— 攻擊者把 name 改指到自己的 pubkey 後,自己的 kind-0 也寫上同一個 identifier,兩邊完全自洽,綠勾照畫。雙向檢查只證明「當下綁定自洽」,不證明「還是同一個人」。
-- **G5 rebind 永久留痕**:`rebind_generation >= 1` 的 name,viewer 永久顯示「曾經重新綁定」標記,近 90 天內徽章降 `stale`。
+- **G5 rebind 永久留痕**:`rebind_generation >= 1` 的 name,viewer 永久顯示「曾經重新綁定」標記,徽章不降級(Owner 決定 2026-12-09,見 G3a)。
   - 理由:真正的受害者是舊名片持有人 —— 他們掃到同一個 `/@name` 但背後已換人,雙向驗證對他們不會報警,永久標記是唯一能讓他們察覺的管道。與 repo 既有的「誠實五態、永不假綠」同一條原則。
 - **G6 護照 / ZK 恢復本版不做**:三個實證阻礙 ——(a)`packages/shared/src/badges/` 沒有 passport badge,護照現在沒有任何東西進入已發布的 record,恢復時無從比對;(b)`apps/expo/src/zk/passportAnchorStore.ts` 的 anchor 是**每次安裝隨機**,設計目的正好是防止跨安裝辨識;(c)要能比對就必須發布跨安裝穩定的 nullifier,那等於公開一個全球唯一的人類識別碼。再加上 Android libc++ ABI bug 會讓 ZK 靜默降級成 SD-JWT fallback(`trustLevel: 'white'`)—— **降級的 fallback 被當恢復憑據接受 = 直接把 handle 送人**。
 - **G7 改名與舊網址**:每個 pubkey 90 天內最多改名一次。舊 `/@name` 在 90 天內用 client-side redirect 導向新 name;期滿後停止解析,但仍是原 pubkey 的永久 tombstone,永不轉讓第二人。
@@ -72,7 +72,7 @@
 
 - 200 `{ "name", "status": "active"|"redirected"|"released", "redirectTo": string|null, "redirectUntil": number|null, "rebindGeneration": number, "reboundAt": number|null }`;未註冊過 → 404。`redirected` 只在 90 天有效窗內回傳,期滿後對外為 `released`。
 - `Cache-Control: no-store` + CORS `*`。**刻意不快取**:其他端點快取無妨,但過期的答案會**隱藏**剛發生的 rebind —— 正是這個標記存在要防的那種失敗。
-- viewer 必須把 `rebindGeneration >= 1` 呈現為永久標記,`reboundAt` 在 90 天內則徽章降 `stale`。
+- viewer 必須把 `rebindGeneration >= 1` 呈現為永久標記;徽章不因 `reboundAt` 降級(2026-12-09)。
 
 ### 1.5 `POST /id/recover` — 遺失金鑰後重新綁定(NIP-98 auth,純密碼學驗證)
 
